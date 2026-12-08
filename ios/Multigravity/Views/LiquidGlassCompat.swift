@@ -150,3 +150,48 @@ extension View {
         }
     }
 }
+
+// MARK: - iOS 17 compatibility shims · 第二块（1-arg 回调 / 滚动相位 / 初始锚点）
+
+extension View {
+    @ViewBuilder
+    func mgyOnGeometryChange<T: Equatable>(
+        for type: T.Type,
+        of transform: @escaping (GeometryProxy) -> T,
+        action: @escaping (T) -> Void
+    ) -> some View {
+        if #available(iOS 18.0, *) {
+            self.onGeometryChange(for: type, of: transform) { newValue in action(newValue) }
+        } else {
+            MgyGeometryObserver(transform: transform, action: { _, newValue in action(newValue) }, content: { self })
+        }
+    }
+}
+
+/// iOS 17 上没有 ScrollPhase（iOS 18 类型），用同形枚举承接调用点
+enum MgyScrollPhase {
+    case idle, tracking, interacting, decelerating, animating
+}
+
+extension View {
+    @ViewBuilder
+    func mgyOnScrollPhaseChange(_ action: @escaping (MgyScrollPhase, MgyScrollPhase) -> Void) -> some View {
+        if #available(iOS 18.0, *) {
+            self.onScrollPhaseChange { oldPhase, newPhase in
+                func map(_ p: ScrollPhase) -> MgyScrollPhase {
+                    switch p {
+                    case .idle: return .idle
+                    case .tracking: return .tracking
+                    case .interacting: return .interacting
+                    case .decelerating: return .decelerating
+                    case .animating: return .animating
+                    @unknown default: return .idle
+                    }
+                }
+                action(map(oldPhase), map(newPhase))
+            }
+        } else {
+            self
+        }
+    }
+}

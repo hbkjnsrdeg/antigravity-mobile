@@ -76,11 +76,13 @@ public final class ActivityManager {
         observersStarted = true
 
         // 1. Observe Push-to-Start token (allows gateway to launch Live Activity even when app is closed)
+        if #available(iOS 17.2, *) {
         pushToStartTask = Task {
             for await tokenData in Activity<AgentActivityAttributes>.pushToStartTokenUpdates {
                 let hex = tokenData.map { String(format: "%02x", $0) }.joined()
                 PushNotificationManager.shared.updateLiveActivityStartToken(hex)
             }
+        }
         }
 
         // 2. Deduplicate and attach observers to any already-alive activities on launch,

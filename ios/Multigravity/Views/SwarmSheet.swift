@@ -1815,7 +1815,7 @@ private struct SwarmBoardScrollContent<RowContent: View>: View {
                 .refreshable {
                     await onRefresh()
                 }
-                .onScrollPhaseChange { _, newPhase in
+                .mgyOnScrollPhaseChange { _, newPhase in
                     if newPhase == .interacting {
                         scrollToBottomTask?.cancel()
                         scrollToBottomTask = nil

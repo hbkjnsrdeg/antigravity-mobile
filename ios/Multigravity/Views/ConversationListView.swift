@@ -5628,75 +5628,75 @@ private struct BranchInternalTreeConnector: Shape {
 }
 
 /// Direction-gated UIKit pan recognizer for embedded swipe cards inside SwiftUI List so vertical scrolling stays 100% native.
-private struct HorizontalSwipePanGesture: UIGestureRecognizerRepresentable {
-    var canSwipeRight: () -> Bool = { true }
-    var onBegan: () -> Void
-    var onChanged: (CGFloat) -> Void
-    var onEnded: (CGFloat, CGFloat) -> Void
-
-    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
-        Coordinator(canSwipeRight: canSwipeRight)
-    }
-
-    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
-        let pan = UIPanGestureRecognizer()
-        pan.maximumNumberOfTouches = 1
-        pan.cancelsTouchesInView = true
-        pan.delegate = context.coordinator
-        return pan
-    }
-
-    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
-        context.coordinator.canSwipeRight = canSwipeRight
-    }
-
-    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
-        let tx = recognizer.translation(in: recognizer.view).x
-        let vx = recognizer.velocity(in: recognizer.view).x
-        switch recognizer.state {
-        case .began:
-            onBegan()
-        case .changed:
-            onChanged(tx)
-        case .ended, .cancelled, .failed:
-            onEnded(tx, vx)
-        default:
-            break
-        }
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var canSwipeRight: () -> Bool
-
-        init(canSwipeRight: @escaping () -> Bool) {
-            self.canSwipeRight = canSwipeRight
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
-                return false
-            }
-            let vel = pan.velocity(in: view)
-            let trans = pan.translation(in: view)
-            let absVX = abs(vel.x)
-            let absVY = abs(vel.y)
-            let isHorizontal: Bool
-            let isRightward: Bool
-            if absVX > 10 || absVY > 10 {
-                isHorizontal = absVX > absVY * 1.4
-                isRightward = vel.x > 0
-            } else {
-                isHorizontal = abs(trans.x) > abs(trans.y) * 1.4 && abs(trans.x) > 4
-                isRightward = trans.x > 0
-            }
-            guard isHorizontal else { return false }
-            if isRightward && !canSwipeRight() {
-                return false
-            }
-            return true
-        }
-    }
-}
+// [ios17] private struct HorizontalSwipePanGesture: UIGestureRecognizerRepresentable {
+// [ios17]     var canSwipeRight: () -> Bool = { true }
+// [ios17]     var onBegan: () -> Void
+// [ios17]     var onChanged: (CGFloat) -> Void
+// [ios17]     var onEnded: (CGFloat, CGFloat) -> Void
+// [ios17] 
+// [ios17]     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+// [ios17]         Coordinator(canSwipeRight: canSwipeRight)
+// [ios17]     }
+// [ios17] 
+// [ios17]     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+// [ios17]         let pan = UIPanGestureRecognizer()
+// [ios17]         pan.maximumNumberOfTouches = 1
+// [ios17]         pan.cancelsTouchesInView = true
+// [ios17]         pan.delegate = context.coordinator
+// [ios17]         return pan
+// [ios17]     }
+// [ios17] 
+// [ios17]     func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+// [ios17]         context.coordinator.canSwipeRight = canSwipeRight
+// [ios17]     }
+// [ios17] 
+// [ios17]     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+// [ios17]         let tx = recognizer.translation(in: recognizer.view).x
+// [ios17]         let vx = recognizer.velocity(in: recognizer.view).x
+// [ios17]         switch recognizer.state {
+// [ios17]         case .began:
+// [ios17]             onBegan()
+// [ios17]         case .changed:
+// [ios17]             onChanged(tx)
+// [ios17]         case .ended, .cancelled, .failed:
+// [ios17]             onEnded(tx, vx)
+// [ios17]         default:
+// [ios17]             break
+// [ios17]         }
+// [ios17]     }
+// [ios17] 
+// [ios17]     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+// [ios17]         var canSwipeRight: () -> Bool
+// [ios17] 
+// [ios17]         init(canSwipeRight: @escaping () -> Bool) {
+// [ios17]             self.canSwipeRight = canSwipeRight
+// [ios17]         }
+// [ios17] 
+// [ios17]         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+// [ios17]             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
+// [ios17]                 return false
+// [ios17]             }
+// [ios17]             let vel = pan.velocity(in: view)
+// [ios17]             let trans = pan.translation(in: view)
+// [ios17]             let absVX = abs(vel.x)
+// [ios17]             let absVY = abs(vel.y)
+// [ios17]             let isHorizontal: Bool
+// [ios17]             let isRightward: Bool
+// [ios17]             if absVX > 10 || absVY > 10 {
+// [ios17]                 isHorizontal = absVX > absVY * 1.4
+// [ios17]                 isRightward = vel.x > 0
+// [ios17]             } else {
+// [ios17]                 isHorizontal = abs(trans.x) > abs(trans.y) * 1.4 && abs(trans.x) > 4
+// [ios17]                 isRightward = trans.x > 0
+// [ios17]             }
+// [ios17]             guard isHorizontal else { return false }
+// [ios17]             if isRightward && !canSwipeRight() {
+// [ios17]                 return false
+// [ios17]             }
+// [ios17]             return true
+// [ios17]         }
+// [ios17]     }
+// [ios17] }
 
 /// Embedded child side-question card inside the recessed branch drawer with Tap, Long-Press Context Menu (Copy ID / Delete), and trailing Delete swipe.
 private struct BranchChildSwipeRow<StatusBadge: View>: View {
@@ -5796,40 +5796,40 @@ private struct BranchChildSwipeRow<StatusBadge: View>: View {
                     onTap()
                 }
             }
-            .gesture(
-                HorizontalSwipePanGesture(
-                    canSwipeRight: { offsetX < -0.5 },
-                    onBegan: {
-                        onWillBeginSwipe()
-                        dragStartOffset = offsetX
-                    },
-                    onChanged: { tx in
-                        let raw = dragStartOffset + tx
-                        if raw > 0 {
-                            offsetX = 0
-                        } else if raw < -maxTrailingReveal {
-                            offsetX = -maxTrailingReveal + (raw + maxTrailingReveal) * 0.22
-                        } else {
-                            offsetX = raw
-                        }
-                    },
-                    onEnded: { _, vx in
-                        let target: CGFloat
-                        if vx < -420 || offsetX < -maxTrailingReveal * 0.45 {
-                            target = -maxTrailingReveal
-                        } else {
-                            target = 0
-                        }
-                        if target != 0 && dragStartOffset == 0 {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        }
-                        withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
-                            offsetX = target
-                        }
-                        onSwipeStateChanged(target != 0)
-                    }
-                )
-            )
+// [ios17]             .gesture(
+// [ios17]                 HorizontalSwipePanGesture(
+// [ios17]                     canSwipeRight: { offsetX < -0.5 },
+// [ios17]                     onBegan: {
+// [ios17]                         onWillBeginSwipe()
+// [ios17]                         dragStartOffset = offsetX
+// [ios17]                     },
+// [ios17]                     onChanged: { tx in
+// [ios17]                         let raw = dragStartOffset + tx
+// [ios17]                         if raw > 0 {
+// [ios17]                             offsetX = 0
+// [ios17]                         } else if raw < -maxTrailingReveal {
+// [ios17]                             offsetX = -maxTrailingReveal + (raw + maxTrailingReveal) * 0.22
+// [ios17]                         } else {
+// [ios17]                             offsetX = raw
+// [ios17]                         }
+// [ios17]                     },
+// [ios17]                     onEnded: { _, vx in
+// [ios17]                         let target: CGFloat
+// [ios17]                         if vx < -420 || offsetX < -maxTrailingReveal * 0.45 {
+// [ios17]                             target = -maxTrailingReveal
+// [ios17]                         } else {
+// [ios17]                             target = 0
+// [ios17]                         }
+// [ios17]                         if target != 0 && dragStartOffset == 0 {
+// [ios17]                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+// [ios17]                         }
+// [ios17]                         withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+// [ios17]                             offsetX = target
+// [ios17]                         }
+// [ios17]                         onSwipeStateChanged(target != 0)
+// [ios17]                     }
+// [ios17]                 )
+// [ios17]             )
             .modifier(RowActions(
                 isSplit: isSplit,
                 item: item,
