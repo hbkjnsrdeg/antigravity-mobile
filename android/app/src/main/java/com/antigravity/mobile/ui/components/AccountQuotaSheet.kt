@@ -1,0 +1,2162 @@
+package com.antigravity.mobile.ui.components
+
+import com.antigravity.mobile.ui.util.loc
+import android.widget.Toast
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.antigravity.mobile.data.model.AutoSwitchConfig
+import com.antigravity.mobile.data.model.AutoSwitchResponse
+import com.antigravity.mobile.data.model.CockpitAccountQuota
+import com.antigravity.mobile.data.model.QuotaBucketKind
+import com.antigravity.mobile.data.model.CockpitQuotaBucket
+import com.antigravity.mobile.data.model.CockpitQuotaResponse
+import com.antigravity.mobile.data.model.DailyTokenRecord
+import com.antigravity.mobile.data.model.TokenHistoryResponse
+import com.antigravity.mobile.data.service.ApiClient
+import com.antigravity.mobile.ui.theme.AntigravityTheme
+import com.antigravity.mobile.ui.util.L10n
+import com.antigravity.mobile.ui.util.ShareImageUtils
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.text.SimpleDateFormat
+import java.util.*
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun AccountQuotaSheet(
+    quotaData: CockpitQuotaResponse?,
+    isRefreshing: Boolean,
+    showWeeklyPaceCursor: Boolean = true,
+    selectedQuotaBucket: QuotaBucketKind = QuotaBucketKind.GEMINI_5H,
+    onSelectQuotaBucket: ((QuotaBucketKind) -> Unit)? = null,
+    isMasked: Boolean = false,
+    onToggleMask: () -> Unit = {},
+    tokenHistory: TokenHistoryResponse? = null,
+    isLoadingTokenHistory: Boolean = false,
+    onLoadTokenHistory: (Boolean) -> Unit = {},
+    onLazyRefresh: () -> Unit = {},
+    onRefresh: () -> Unit,
+    onSwitchAccount: (String) -> Unit,
+    onDismiss: () -> Unit,
+    initialTab: Int = 0,
+    modifier: Modifier = Modifier
+) {
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
+    var isSavingTokenHistory by remember { mutableStateOf(false) }
+    var isSharingTokenHistory by remember { mutableStateOf(false) }
+    var showTokenHistoryShareSheet by remember { mutableStateOf(false) }
+    var selectedHeatmapDate by remember { mutableStateOf<String?>(null) }
+    var pendingSwitchAccount by remember { mutableStateOf<CockpitAccountQuota?>(null) }
+    var paceDetailTitleAndInfo by remember { mutableStateOf<Triple<String, com.antigravity.mobile.data.model.WeeklyPaceInfo, CockpitQuotaBucket?>?>(null) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val currentSelectedTab by rememberUpdatedState(selectedTab)
+    val currentOnLoadTokenHistory by rememberUpdatedState(onLoadTokenHistory)
+    val currentOnLazyRefresh by rememberUpdatedState(onLazyRefresh)
+    val prefs = remember(context) { com.antigravity.mobile.data.service.PreferencesManager(context) }
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == 0) {
+            currentOnLazyRefresh()
+            return@LaunchedEffect
+        }
+        if (selectedTab != 1) return@LaunchedEffect
+        currentOnLoadTokenHistory(false)
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                currentOnLoadTokenHistory(false)
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && currentSelectedTab == 1) {
+                currentOnLoadTokenHistory(false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    var hasInitializedChartType by remember { mutableStateOf(tokenHistory != null) }
+    var selectedChartType by remember {
+        mutableStateOf(
+            if (tokenHistory != null) {
+                TokenHistoryChartType.resolveDefault(prefs.tokenHistoryChartType, tokenHistory.summary.activeDays)
+            } else {
+                TokenHistoryChartType.fromStorageKey(prefs.tokenHistoryChartType) ?: TokenHistoryChartType.DAILY_BARS
+            }
+        )
+    }
+    LaunchedEffect(tokenHistory) {
+        if (!hasInitializedChartType && tokenHistory != null) {
+            selectedChartType = TokenHistoryChartType.resolveDefault(
+                prefs.tokenHistoryChartType,
+                tokenHistory.summary.activeDays
+            )
+            hasInitializedChartType = true
+        }
+    }
+    val isSystemDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val density = LocalDensity.current
+    val cardGraphicsLayer = rememberGraphicsLayer()
+    val scaledCardLayer = rememberGraphicsLayer()
+
+    val current = quotaData?.currentAccount
+    val otherAccounts = remember(quotaData, current) {
+        val all = quotaData?.accounts ?: emptyList()
+        if (current != null) {
+            all.filter { it.id != current.id }
+        } else {
+            all
+        }
+    }
+    val selectedRecord = remember(tokenHistory?.dailyMatrix, selectedHeatmapDate) {
+        val matrix = tokenHistory?.dailyMatrix ?: emptyList()
+        val activeDate = selectedHeatmapDate
+            ?: matrix.lastOrNull { it.total > 0 }?.date
+            ?: matrix.lastOrNull()?.date
+        matrix.firstOrNull { it.date == activeDate }
+    }
+    val colors = AntigravityTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val tightTextStyle = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        sheetMaxWidth = Dp.Unspecified,
+        containerColor = Color.Transparent,
+        shape = RectangleShape,
+        tonalElevation = 0.dp,
+        dragHandle = null,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        modifier = modifier
+            .fillMaxWidth()
+            .fillMaxHeight()
+    ) {
+        TallSheetBody(containerColor = colors.background, onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier.fillMaxSize()
+        ) {
+            // Floating grab handle hinting pull-down dismissal (matching iOS Capsule 38x5)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 38.dp, height = 5.dp)
+                        .clip(CircleShape)
+                        .background(colors.textMuted.copy(alpha = 0.35f))
+                )
+            }
+
+            suspend fun captureTokenHistoryBitmap(): android.graphics.Bitmap {
+                if (cardGraphicsLayer.size.width <= 0 || cardGraphicsLayer.size.height <= 0) {
+                    kotlinx.coroutines.delay(120)
+                }
+                val size = cardGraphicsLayer.size
+                val maxPixelHeight = 8192
+                return if (size.height > maxPixelHeight) {
+                    val ratio = maxPixelHeight.toFloat() / size.height
+                    val target = androidx.compose.ui.unit.IntSize(
+                        (size.width * ratio).roundToInt().coerceAtLeast(1),
+                        maxPixelHeight
+                    )
+                    scaledCardLayer.record(density, androidx.compose.ui.unit.LayoutDirection.Ltr, target) {
+                        scale(ratio, pivot = Offset.Zero) {
+                            drawLayer(cardGraphicsLayer)
+                        }
+                    }
+                    scaledCardLayer.toImageBitmap().asAndroidBitmap()
+                } else {
+                    cardGraphicsLayer.toImageBitmap().asAndroidBitmap()
+                }
+            }
+
+            // Header title row: Mask/Save (Left), Centered Title, Refresh/Share (Right)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (selectedTab == 0) {
+                    IconButton(
+                        onClick = onToggleMask,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 8.dp)
+                            .size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isMasked) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = "Toggle Mask",
+                            tint = if (isMasked) colors.accentBlue else colors.textSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = {
+                            if (tokenHistory == null || isSavingTokenHistory || isSharingTokenHistory) return@IconButton
+                            scope.launch {
+                                isSavingTokenHistory = true
+                                try {
+                                    ShareImageUtils.saveBitmapToGallery(context, captureTokenHistoryBitmap())
+                                } catch (e: Throwable) {
+                                    android.util.Log.e("AccountQuotaSheet", "Save token history failed", e)
+                                    Toast.makeText(context, "长图保存失败: %s".loc(e.localizedMessage ?: e.message.orEmpty()), Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    isSavingTokenHistory = false
+                                }
+                            }
+                        },
+                        enabled = tokenHistory != null && !isLoadingTokenHistory && !isSavingTokenHistory && !isSharingTokenHistory,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 8.dp)
+                            .size(34.dp)
+                    ) {
+                        if (isSavingTokenHistory) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accentBlue
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.FileDownload,
+                                contentDescription = "保存到相册".loc,
+                                tint = if (tokenHistory == null) colors.textMuted else colors.accentBlue,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "账户与配额".loc,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    lineHeight = 20.sp,
+                    style = tightTextStyle,
+                    color = colors.textPrimary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 48.dp)
+                        .align(Alignment.Center)
+                )
+
+                if (selectedTab == 0) {
+                    IconButton(
+                        onClick = onRefresh,
+                        enabled = !isRefreshing,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 8.dp)
+                            .size(34.dp)
+                    ) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accentBlue
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh",
+                                tint = colors.accentBlue,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                } else {
+                    IconButton(
+                        onClick = {
+                            if (tokenHistory == null || isSavingTokenHistory || isSharingTokenHistory) return@IconButton
+                            showTokenHistoryShareSheet = true
+                        },
+                        enabled = tokenHistory != null && !isLoadingTokenHistory && !isSavingTokenHistory && !isSharingTokenHistory,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 8.dp)
+                            .size(34.dp)
+                    ) {
+                        if (isLoadingTokenHistory || isSharingTokenHistory) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accentBlue
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = "分享".loc,
+                                tint = if (tokenHistory == null) colors.textMuted else colors.accentBlue,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Segmented tabs: 实时配额 | Token 历史
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.textMuted.copy(alpha = 0.12f))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf("实时配额".loc, "Token 历史".loc).forEachIndexed { idx, label ->
+                    val active = selectedTab == idx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) colors.surface else Color.Transparent)
+                            .clickable {
+                                selectedTab = idx
+                            }
+                            .padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (active) colors.textPrimary else colors.textSecondary,
+                            style = tightTextStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = colors.border)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                if (selectedTab == 1) {
+                    TokenHistoryTabContent(
+                        tokenHistory = tokenHistory,
+                        isLoading = isLoadingTokenHistory,
+                        onRetry = { onLoadTokenHistory(true) },
+                        selectedDate = selectedHeatmapDate,
+                        onSelectDate = { selectedHeatmapDate = it },
+                        selectedChart = selectedChartType,
+                        onSelectChart = { chart ->
+                            selectedChartType = chart
+                            hasInitializedChartType = true
+                            prefs.tokenHistoryChartType = chart.storageKey
+                        }
+                    )
+                } else {
+                // Section 1: 当前使用账号
+                if (current != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "当前使用账号".loc,
+                                color = colors.textSecondary,
+                                fontSize = 13.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = tightTextStyle
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (onSelectQuotaBucket != null) {
+                                    val isAuto = selectedQuotaBucket == QuotaBucketKind.AUTO
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(if (isAuto) colors.accentBlue.copy(alpha = 0.14f) else colors.textMuted.copy(alpha = 0.12f))
+                                            .border(
+                                                0.5.dp,
+                                                if (isAuto) colors.accentBlue.copy(alpha = 0.45f) else colors.border,
+                                                CircleShape
+                                            )
+                                            .clickable {
+                                                val next = if (isAuto) {
+                                                    if (current.isFreeTier) QuotaBucketKind.GEMINI_WEEKLY else QuotaBucketKind.GEMINI_5H
+                                                } else {
+                                                    QuotaBucketKind.AUTO
+                                                }
+                                                onSelectQuotaBucket(next)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = when (L10n.currentLang) {
+                                                L10n.AppLang.EN -> "Auto Tightest"
+                                                L10n.AppLang.JA -> "自動最小"
+                                                L10n.AppLang.TR -> "Oto En Az"
+                                                L10n.AppLang.ZH_HANT -> "自動最緊"
+                                                L10n.AppLang.ZH -> "自动最紧"
+                                            },
+                                            color = if (isAuto) colors.accentBlue else colors.textSecondary,
+                                            fontSize = 11.sp,
+                                            lineHeight = 13.sp,
+                                            fontWeight = if (isAuto) FontWeight.SemiBold else FontWeight.Medium,
+                                            style = tightTextStyle
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.accentBlue.copy(alpha = 0.12f))
+                                        .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.accentBlue)
+                                    )
+                                    Text(
+                                        text = "使用中".loc,
+                                        color = colors.accentBlue,
+                                        fontSize = 11.sp,
+                                        lineHeight = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = tightTextStyle
+                                    )
+                                }
+                            }
+                        }
+
+                        AccountQuotaCard(
+                            account = current,
+                            isCurrent = true,
+                            isMasked = isMasked,
+                            showWeeklyPaceCursor = showWeeklyPaceCursor,
+                            selectedQuotaBucket = selectedQuotaBucket,
+                            onSelectQuotaBucket = onSelectQuotaBucket,
+                            onWeeklyClick = { title, info, b -> paceDetailTitleAndInfo = Triple(title, info, b) },
+                            onSwitch = null
+                        )
+                    }
+                }
+
+                // Section 2: Cockpit 未配置时给出安装提示与配置指引
+                if (quotaData?.needsCockpitInstall == true) {
+                    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                    val context = LocalContext.current
+                    var isGuideExpanded by remember { mutableStateOf(false) }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        ) {
+                            Text(
+                                text = "备用账号".loc,
+                                color = colors.textSecondary,
+                                fontSize = 13.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = tightTextStyle
+                            )
+                            Text(
+                                text = "多账号联动".loc,
+                                color = colors.textMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Normal
+                            )
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.textMuted.copy(alpha = 0.12f))
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "未检测到 Cockpit Tools".loc,
+                                    color = colors.textSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.textMuted.copy(alpha = 0.2f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "可选功能".loc,
+                                        color = colors.textSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "• 单账号用户无需配置，当前额度已正常监控。\n• 若需管理多个 Antigravity 账号并在手机上一键切号，可配合开源工具 Cockpit Tools 与网关联动。".loc,
+                                color = colors.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp
+                            )
+
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "复制 GitHub 链接".loc,
+                                    color = colors.accentBlue,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.clickable {
+                                        clipboard.setText(androidx.compose.ui.text.AnnotatedString("https://github.com/jlcodes99/cockpit-tools"))
+                                        Toast.makeText(context, "GitHub 链接已复制".loc, Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                                Text(
+                                    text = "复制 mgy cockpit 命令".loc,
+                                    color = colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.clickable {
+                                        clipboard.setText(androidx.compose.ui.text.AnnotatedString("mgy cockpit"))
+                                        Toast.makeText(context, "命令已复制: mgy cockpit".loc, Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clickable { isGuideExpanded = !isGuideExpanded }
+                                    .padding(vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (isGuideExpanded) "收起配置步骤 ▲".loc else "查看详细配置步骤 ▼".loc,
+                                    color = colors.textMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+
+                            if (isGuideExpanded) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(colors.surface.copy(alpha = 0.5f))
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "1. 下载安装：从 GitHub Releases 下载 Cockpit Tools 桌面端，在应用中添加/登录备用账号；".loc,
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp
+                                    )
+                                    Text(
+                                        text = "2. 网关联动：在网关电脑终端运行 mgy cockpit，按回车一键开启 HTTP 报表服务与 Token 并重启；".loc,
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp
+                                    )
+                                    Text(
+                                        text = "3. 手机刷新：在手机端下拉刷新，即可查看到所有备用账号的实时额度并自由切换。".loc,
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (otherAccounts.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        Text(
+                            text = "备用账号 (%d)".loc(otherAccounts.size),
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = tightTextStyle,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+
+                        otherAccounts.forEach { acc ->
+                            AccountQuotaCard(
+                                account = acc,
+                                isCurrent = false,
+                                isMasked = isMasked,
+                                showWeeklyPaceCursor = showWeeklyPaceCursor,
+                                onWeeklyClick = { title, info, b -> paceDetailTitleAndInfo = Triple(title, info, b) },
+                                onSwitch = { pendingSwitchAccount = acc }
+                            )
+                        }
+
+                        AutoSwitchCollapsibleCard()
+                    }
+                }
+
+                // Footer: Updated at time
+                quotaData?.updatedAt?.takeIf { it > 0 }?.let { timestamp ->
+                    val date = Date(timestamp)
+                    val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+                    Text(
+                        text = "配额数据更新于 %s".loc(timeFmt.format(date)),
+                        color = colors.textMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        style = tightTextStyle,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .wrapContentWidth(Alignment.CenterHorizontally)
+                            .padding(top = 2.dp, bottom = 20.dp)
+                    )
+                }
+                }
+            }
+
+            // 离屏高清长图海报录制容器（0 尺寸占位，屏幕外布局，完整测量并绘制到 GraphicsLayer）
+            if (tokenHistory != null) {
+                Box(
+                    modifier = Modifier
+                        .layout { measurable, _ ->
+                            val widthPx = (TOKEN_HISTORY_SHARE_CARD_WIDTH.toPx()).roundToInt()
+                            val placeable = measurable.measure(
+                                Constraints(
+                                    minWidth = widthPx,
+                                    maxWidth = widthPx,
+                                    minHeight = 0,
+                                    maxHeight = Constraints.Infinity
+                                )
+                            )
+                            layout(0, 0) {
+                                placeable.place(-10000, -10000)
+                            }
+                        }
+                        .drawWithContent {
+                            cardGraphicsLayer.record {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                ) {
+                    TokenHistoryShareCard(
+                        tokenHistory = tokenHistory,
+                        selectedRecord = selectedRecord,
+                        chartType = selectedChartType,
+                        skin = prefs.resolvedShareCardSkin(isSystemDark)
+                    )
+                }
+            }
+        }
+            }
+    }
+
+    // Switch account confirmation dialog
+    pendingSwitchAccount?.let { acc ->
+        AlertDialog(
+            onDismissRequest = { pendingSwitchAccount = null },
+            title = {
+                Text(
+                    text = "确认切换账号".loc,
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "切换到 %s 将关闭并重启电脑上的 Antigravity。".loc(if (isMasked) maskEmail(acc.email) else acc.email),
+                    color = colors.textSecondary,
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val targetId = acc.id
+                        pendingSwitchAccount = null
+                        onSwitchAccount(targetId)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accentBlue),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("切换并重启 Antigravity".loc, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSwitchAccount = null }) {
+                    Text("取消".loc, color = colors.textSecondary)
+                }
+            },
+            containerColor = colors.surface
+        )
+    }
+
+    paceDetailTitleAndInfo?.let { (title, info, bucket) ->
+        WeeklyPaceDetailDialog(
+            title = title,
+            info = info,
+            bucket = bucket,
+            onDismiss = { paceDetailTitleAndInfo = null }
+        )
+    }
+
+    if (showTokenHistoryShareSheet && tokenHistory != null) {
+        TokenHistoryShareCardSheet(
+            tokenHistory = tokenHistory,
+            selectedRecord = selectedRecord,
+            chartType = selectedChartType,
+            onDismiss = { showTokenHistoryShareSheet = false }
+        )
+    }
+}
+
+private val CompactPlatformTextStyle = PlatformTextStyle(includeFontPadding = false)
+private val CompactTextStyle = TextStyle(platformStyle = CompactPlatformTextStyle)
+
+@Composable
+private fun AccountQuotaCard(
+    account: CockpitAccountQuota,
+    isCurrent: Boolean,
+    isMasked: Boolean,
+    showWeeklyPaceCursor: Boolean = true,
+    selectedQuotaBucket: QuotaBucketKind = QuotaBucketKind.GEMINI_5H,
+    onSelectQuotaBucket: ((QuotaBucketKind) -> Unit)? = null,
+    onWeeklyClick: ((String, com.antigravity.mobile.data.model.WeeklyPaceInfo, CockpitQuotaBucket?) -> Unit)? = null,
+    onSwitch: (() -> Unit)?
+) {
+    val colors = AntigravityTheme.colors
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surface)
+            .border(
+                if (isCurrent) 1.5.dp else 0.5.dp,
+                if (isCurrent) colors.accentBlue.copy(alpha = 0.45f) else colors.border,
+                RoundedCornerShape(14.dp)
+            )
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        // Header row: Email + Tier Badge + iOS-style Switch button for non-current accounts
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val displayEmail = if (isMasked) maskEmail(account.email) else account.email
+                Text(
+                    text = displayEmail,
+                    color = colors.textPrimary,
+                    fontSize = 15.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = CompactTextStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                TierBadge(tier = account.subscriptionTier)
+            }
+
+            if (!isCurrent && onSwitch != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                IosSwitchButton(onClick = onSwitch)
+            }
+        }
+
+        HorizontalDivider(color = colors.separator.copy(alpha = 0.25f), thickness = 0.5.dp)
+
+        val isFree = account.isFreeTier
+        val resolvedSelectedKind = if (isCurrent) {
+            account.resolvedQuotaDisplay(selectedQuotaBucket)?.first
+        } else {
+            null
+        }
+
+        // Metrics Grid: Free accounts show 2 weekly quotas; others show 4 metrics (5h + weekly)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (isFree) {
+                // Free 账号仅展示两个 weekly 数值：Row 1: Left Gemini · Weekly, Right Claude · Weekly
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    QuotaMetricCell(
+                        title = "Gemini · Weekly",
+                        bucket = account.geminiWeekly,
+                        tier = account.subscriptionTier,
+                        showPaceCursor = showWeeklyPaceCursor,
+                        isCurrentAccount = isCurrent,
+                        isSelected = isCurrent && resolvedSelectedKind == QuotaBucketKind.GEMINI_WEEKLY,
+                        onSelect = onSelectQuotaBucket?.let { cb -> { cb(QuotaBucketKind.GEMINI_WEEKLY) } },
+                        onWeeklyClick = onWeeklyClick?.let { cb -> { cb("Gemini · Weekly", it, account.geminiWeekly) } },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuotaMetricCell(
+                        title = "Claude · Weekly",
+                        bucket = account.claudeWeekly,
+                        tier = account.subscriptionTier,
+                        showPaceCursor = showWeeklyPaceCursor,
+                        isCurrentAccount = isCurrent,
+                        isSelected = isCurrent && resolvedSelectedKind == QuotaBucketKind.CLAUDE_WEEKLY,
+                        onSelect = onSelectQuotaBucket?.let { cb -> { cb(QuotaBucketKind.CLAUDE_WEEKLY) } },
+                        onWeeklyClick = onWeeklyClick?.let { cb -> { cb("Claude · Weekly", it, account.claudeWeekly) } },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            } else {
+                // Row 1: Gemini (5h in left, Weekly in right)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    QuotaMetricCell(
+                        title = "Gemini · 5h",
+                        bucket = account.gemini5h,
+                        tier = account.subscriptionTier,
+                        showPaceCursor = showWeeklyPaceCursor,
+                        isCurrentAccount = isCurrent,
+                        isSelected = isCurrent && resolvedSelectedKind == QuotaBucketKind.GEMINI_5H,
+                        onSelect = onSelectQuotaBucket?.let { cb -> { cb(QuotaBucketKind.GEMINI_5H) } },
+                        onWeeklyClick = onWeeklyClick?.let { cb -> { cb("Gemini · 5h", it, account.gemini5h) } },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuotaMetricCell(
+                        title = "Gemini · Weekly",
+                        bucket = account.geminiWeekly,
+                        tier = account.subscriptionTier,
+                        showPaceCursor = showWeeklyPaceCursor,
+                        isCurrentAccount = isCurrent,
+                        isSelected = isCurrent && resolvedSelectedKind == QuotaBucketKind.GEMINI_WEEKLY,
+                        onSelect = onSelectQuotaBucket?.let { cb -> { cb(QuotaBucketKind.GEMINI_WEEKLY) } },
+                        onWeeklyClick = onWeeklyClick?.let { cb -> { cb("Gemini · Weekly", it, account.geminiWeekly) } },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Row 2: Claude (5h in left, Weekly in right)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    QuotaMetricCell(
+                        title = "Claude · 5h",
+                        bucket = account.claude5h,
+                        tier = account.subscriptionTier,
+                        showPaceCursor = showWeeklyPaceCursor,
+                        isCurrentAccount = isCurrent,
+                        isSelected = isCurrent && resolvedSelectedKind == QuotaBucketKind.CLAUDE_5H,
+                        onSelect = onSelectQuotaBucket?.let { cb -> { cb(QuotaBucketKind.CLAUDE_5H) } },
+                        onWeeklyClick = onWeeklyClick?.let { cb -> { cb("Claude · 5h", it, account.claude5h) } },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuotaMetricCell(
+                        title = "Claude · Weekly",
+                        bucket = account.claudeWeekly,
+                        tier = account.subscriptionTier,
+                        showPaceCursor = showWeeklyPaceCursor,
+                        isCurrentAccount = isCurrent,
+                        isSelected = isCurrent && resolvedSelectedKind == QuotaBucketKind.CLAUDE_WEEKLY,
+                        onSelect = onSelectQuotaBucket?.let { cb -> { cb(QuotaBucketKind.CLAUDE_WEEKLY) } },
+                        onWeeklyClick = onWeeklyClick?.let { cb -> { cb("Claude · Weekly", it, account.claudeWeekly) } },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        val activeResets = account.activeBankedResets
+        if (activeResets.isNotEmpty()) {
+            HorizontalDivider(color = colors.separator.copy(alpha = 0.25f), thickness = 0.5.dp)
+            BankedResetsReadOnlySection(resets = activeResets)
+        }
+    }
+}
+
+private fun buildBankedResetTicketPath(
+    size: Size,
+    cornerRadiusPx: Float,
+    stubWidthPx: Float,
+    notchRadiusPx: Float
+): Pair<Path, Float> {
+    val w = size.width
+    val h = size.height
+    val r = minOf(cornerRadiusPx, w / 2f, h / 2f)
+    val nr = minOf(notchRadiusPx, h / 3f)
+    val minCutX = r + nr + 2f
+    val maxCutX = (w - r - nr - 2f).coerceAtLeast(minCutX)
+    val cutX = (w - stubWidthPx).coerceIn(minCutX, maxCutX)
+
+    val path = Path().apply {
+        moveTo(r, 0f)
+        lineTo(cutX - nr, 0f)
+        arcTo(
+            rect = Rect(cutX - nr, -nr, cutX + nr, nr),
+            startAngleDegrees = 180f,
+            sweepAngleDegrees = -180f,
+            forceMoveTo = false
+        )
+        lineTo(w - r, 0f)
+        arcTo(
+            rect = Rect(w - 2f * r, 0f, w, 2f * r),
+            startAngleDegrees = -90f,
+            sweepAngleDegrees = 90f,
+            forceMoveTo = false
+        )
+        lineTo(w, h - r)
+        arcTo(
+            rect = Rect(w - 2f * r, h - 2f * r, w, h),
+            startAngleDegrees = 0f,
+            sweepAngleDegrees = 90f,
+            forceMoveTo = false
+        )
+        lineTo(cutX + nr, h)
+        arcTo(
+            rect = Rect(cutX - nr, h - nr, cutX + nr, h + nr),
+            startAngleDegrees = 0f,
+            sweepAngleDegrees = -180f,
+            forceMoveTo = false
+        )
+        lineTo(r, h)
+        arcTo(
+            rect = Rect(0f, h - 2f * r, 2f * r, h),
+            startAngleDegrees = 90f,
+            sweepAngleDegrees = 90f,
+            forceMoveTo = false
+        )
+        lineTo(0f, r)
+        arcTo(
+            rect = Rect(0f, 0f, 2f * r, 2f * r),
+            startAngleDegrees = 180f,
+            sweepAngleDegrees = 90f,
+            forceMoveTo = false
+        )
+        close()
+    }
+    return path to cutX
+}
+
+private class BankedResetTicketShape(
+    private val cornerRadius: Dp,
+    private val stubWidth: Dp,
+    private val notchRadius: Dp
+) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density
+    ): Outline = with(density) {
+        val (path, _) = buildBankedResetTicketPath(
+            size = size,
+            cornerRadiusPx = cornerRadius.toPx(),
+            stubWidthPx = stubWidth.toPx(),
+            notchRadiusPx = notchRadius.toPx()
+        )
+        Outline.Generic(path)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BankedResetsReadOnlySection(
+    resets: List<com.antigravity.mobile.data.model.BankedQuotaReset>
+) {
+    val colors = AntigravityTheme.colors
+    val isDark = colors.isDark
+    val tealAccent = if (isDark) Color(0xFF14B8A6) else Color(0xFF0D9488)
+    val amberWarn = if (isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
+    val pillBg = colors.textSecondary.copy(alpha = if (isDark) 0.16f else 0.12f)
+    val stubWidth = 80.dp
+    val cornerRadius = 10.dp
+    val notchRadius = 5.dp
+    val ticketShape = remember(cornerRadius, stubWidth, notchRadius) {
+        BankedResetTicketShape(cornerRadius, stubWidth, notchRadius)
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        resets.forEach { card ->
+            val isReady = card.effectiveClaimable
+            val isReadySoon = isReady && card.isExpiringSoon
+            val stubAccent = when {
+                isReadySoon -> amberWarn
+                isReady -> tealAccent
+                else -> colors.textSecondary
+            }
+            val stubFill = when {
+                isReadySoon -> amberWarn.copy(alpha = if (isDark) 0.15f else 0.12f)
+                isReady -> tealAccent.copy(alpha = if (isDark) 0.15f else 0.11f)
+                else -> Color.Transparent
+            }
+            val borderColor = when {
+                isReadySoon -> amberWarn.copy(alpha = if (isDark) 0.44f else 0.40f)
+                isReady -> tealAccent.copy(alpha = if (isDark) 0.38f else 0.34f)
+                else -> colors.border
+            }
+            val dashColor = when {
+                isReadySoon -> amberWarn.copy(alpha = 0.45f)
+                isReady -> tealAccent.copy(alpha = if (isDark) 0.42f else 0.36f)
+                else -> colors.textSecondary.copy(alpha = 0.24f)
+            }
+            val borderWidthDp = if (isReady) 0.9.dp else 0.6.dp
+            val pills = card.scopePills
+            val expireText = card.formattedExpireMmDd?.let { mmdd ->
+                if (card.isExpiringSoon) "%s 临期".loc(mmdd) else "%s 过期".loc(mmdd)
+            }
+            val statusText = when {
+                card.isExpired -> "已过期".loc
+                isReady -> "可核销".loc
+                card.isUsageBelowThreshold -> "未达阈值".loc
+                card.isPlanManagerOnly -> "仅方案管理员".loc
+                else -> "暂不可用".loc
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+                    .clip(ticketShape)
+                    .background(colors.surfaceVariant.copy(alpha = if (isDark) 0.85f else 0.58f))
+                    .drawWithContent {
+                        drawContent()
+                        val nrPx = minOf(notchRadius.toPx(), size.height / 3f)
+                        val (borderPath, cutX) = buildBankedResetTicketPath(
+                            size = size,
+                            cornerRadiusPx = cornerRadius.toPx(),
+                            stubWidthPx = stubWidth.toPx(),
+                            notchRadiusPx = notchRadius.toPx()
+                        )
+                        val dashStartY = nrPx + 1.dp.toPx()
+                        val dashEndY = (size.height - nrPx - 1.dp.toPx()).coerceAtLeast(dashStartY)
+                        drawLine(
+                            color = dashColor,
+                            start = Offset(cutX, dashStartY),
+                            end = Offset(cutX, dashEndY),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(
+                                floatArrayOf(3.dp.toPx(), 2.5.dp.toPx()),
+                                0f
+                            )
+                        )
+                        drawPath(
+                            path = borderPath,
+                            color = borderColor,
+                            style = Stroke(width = borderWidthDp.toPx())
+                        )
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 11.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = card.resolvedTitle,
+                            color = colors.textPrimary,
+                            fontSize = 12.5.sp,
+                            lineHeight = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = CompactTextStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (expireText != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.5.dp)
+                            ) {
+                                if (card.isExpiringSoon) {
+                                    Icon(
+                                        imageVector = Icons.Default.Schedule,
+                                        contentDescription = null,
+                                        tint = amberWarn,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                }
+                                Text(
+                                    text = expireText,
+                                    color = if (card.isExpiringSoon) amberWarn else colors.textSecondary,
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = if (card.isExpiringSoon) FontWeight.Bold else FontWeight.Medium,
+                                    style = CompactTextStyle,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+
+                    if (pills.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            pills.forEachIndexed { idx, pill ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(pillBg)
+                                        .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                                ) {
+                                    Text(
+                                        text = pill,
+                                        color = if (idx == 0) colors.textPrimary.copy(alpha = 0.86f) else colors.textSecondary,
+                                        fontSize = 10.sp,
+                                        lineHeight = 12.sp,
+                                        fontWeight = if (idx == 0) FontWeight.SemiBold else FontWeight.Medium,
+                                        style = CompactTextStyle,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .width(stubWidth)
+                        .fillMaxHeight()
+                        .background(stubFill)
+                        .padding(horizontal = 4.dp, vertical = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "×${card.remainingCount}",
+                        color = stubAccent,
+                        fontSize = 15.5.sp,
+                        lineHeight = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        style = CompactTextStyle,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    val isLongStubLabel = statusText.length >= 11
+                    Text(
+                        text = statusText,
+                        color = stubAccent,
+                        fontSize = if (isLongStubLabel) 8.5.sp else 9.5.sp,
+                        lineHeight = if (isLongStubLabel) 10.sp else 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = CompactTextStyle,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun carbonAuroraColors(isDark: Boolean): List<Color> = if (isDark) {
+    listOf(Color(0xFF38BDF8), Color(0xFF6366F1), Color(0xFF2DD4BF))
+} else {
+    listOf(Color(0xFF0284C7), Color(0xFF4F46E5), Color(0xFF0D9488))
+}
+
+@Composable
+private fun TierBadge(tier: String?) {
+    val norm = tier?.trim()?.uppercase(Locale.US) ?: return
+    val colors = AntigravityTheme.colors
+    when (norm) {
+        "ULTRA" -> {
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(
+                                Color(0xFFD97706),
+                                Color(0xFFF59E0B),
+                                Color(0xFFEA580C)
+                            )
+                        )
+                    )
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "ULTRA",
+                    color = Color.White,
+                    fontSize = 9.5.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.5.sp,
+                    style = TextStyle(
+                        platformStyle = CompactPlatformTextStyle,
+                        shadow = Shadow(
+                            color = Color(0x557C2D12),
+                            offset = Offset(0f, 1f),
+                            blurRadius = 1.5f
+                        )
+                    )
+                )
+            }
+        }
+        "PRO" -> {
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(Color(0xFF1D4ED8), Color(0xFF0EA5A5))
+                        )
+                    )
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "PRO",
+                    color = Color.White,
+                    fontSize = 9.5.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.4.sp,
+                    style = CompactTextStyle
+                )
+            }
+        }
+        "FREE" -> {
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(colors.textSecondary.copy(alpha = 0.16f))
+                    .border(0.5.dp, colors.textSecondary.copy(alpha = 0.32f), RoundedCornerShape(5.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "FREE",
+                    color = colors.textSecondary,
+                    fontSize = 9.5.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.4.sp,
+                    style = CompactTextStyle
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuotaMetricCell(
+    title: String,
+    bucket: CockpitQuotaBucket?,
+    isArgon: Boolean = false,
+    isCarbon: Boolean = false,
+    tier: String? = null,
+    showPaceCursor: Boolean = true,
+    isCurrentAccount: Boolean = false,
+    isSelected: Boolean = false,
+    onSelect: (() -> Unit)? = null,
+    onWeeklyClick: ((com.antigravity.mobile.data.model.WeeklyPaceInfo) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val colors = AntigravityTheme.colors
+    val percent = bucket?.remainingPercent?.coerceIn(0.0, 100.0) ?: 0.0
+    val isPaceSupported = title.contains("Weekly", ignoreCase = true) ||
+        title.contains("5h", ignoreCase = true) ||
+        isArgon ||
+        isCarbon ||
+        title.contains("Argon", ignoreCase = true) ||
+        title.contains("Carbon", ignoreCase = true)
+    val paceInfo = remember(bucket, title, tier) {
+        if (isPaceSupported) bucket?.calculatePaceForTitle(title, tier) else null
+    }
+    val argonAccent = if (colors.isDark) Color(0xFFFF9F0A) else Color(0xFFD97706)
+    val carbonAccent = if (colors.isDark) Color(0xFF818CF8) else Color(0xFF4F46E5)
+    val carbonAuroraColors = carbonAuroraColors(colors.isDark)
+    val carbonTitleColors = if (colors.isDark) {
+        listOf(Color(0xFF60A5FA), Color(0xFF818CF8), Color(0xFF2DD4BF))
+    } else {
+        listOf(Color(0xFF2563EB), Color(0xFF4F46E5), Color(0xFF0D9488))
+    }
+    val isDanger = percent <= 20.0
+    val color = when {
+        isCarbon -> if (isDanger) colors.accentRed else carbonAccent
+        isArgon -> if (isDanger) colors.accentRed else argonAccent
+        percent >= 50 -> colors.accentGreen
+        percent > 20 -> colors.accentOrange
+        else -> colors.accentRed
+    }
+    val isSpecial = isArgon || isCarbon
+    val cellShape = RoundedCornerShape(if (isSpecial) 10.dp else 8.dp)
+    var baseModifier = when {
+        isCarbon -> {
+            modifier
+                .clip(cellShape)
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(
+                            Color(0xFF2563EB).copy(alpha = if (colors.isDark) 0.12f else 0.08f),
+                            Color(0xFF4F46E5).copy(alpha = if (colors.isDark) 0.10f else 0.07f),
+                            Color(0xFF0D9488).copy(alpha = if (colors.isDark) 0.08f else 0.06f)
+                        )
+                    )
+                )
+                .border(
+                    1.dp,
+                    Brush.linearGradient(
+                        colors = listOf(
+                            Color(0xFF3B82F6).copy(alpha = if (colors.isDark) 0.45f else 0.42f),
+                            Color(0xFF6366F1).copy(alpha = if (colors.isDark) 0.42f else 0.38f),
+                            Color(0xFF14B8A6).copy(alpha = if (colors.isDark) 0.38f else 0.36f)
+                        )
+                    ),
+                    cellShape
+                )
+                .padding(horizontal = 11.dp, vertical = 10.dp)
+        }
+        isArgon -> {
+            modifier
+                .clip(cellShape)
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(
+                            Color(0xFFFF9F0A).copy(alpha = if (colors.isDark) 0.13f else 0.11f),
+                            Color(0xFFF97316).copy(alpha = if (colors.isDark) 0.06f else 0.05f)
+                        )
+                    )
+                )
+                .border(
+                    1.dp,
+                    Brush.linearGradient(
+                        colors = listOf(
+                            Color(0xFFFFCA28).copy(alpha = if (colors.isDark) 0.42f else 0.48f),
+                            Color(0xFFFF9F0A).copy(alpha = if (colors.isDark) 0.22f else 0.28f)
+                        )
+                    ),
+                    cellShape
+                )
+                .padding(horizontal = 11.dp, vertical = 10.dp)
+        }
+        else -> {
+            val cellMod = modifier
+                .clip(cellShape)
+                .background(colors.surfaceVariant.copy(alpha = if (colors.isDark) 0.85f else 0.55f))
+                .let { mod ->
+                    if (isSelected) {
+                        mod.border(1.5.dp, colors.accentBlue.copy(alpha = if (colors.isDark) 0.85f else 0.75f), cellShape)
+                    } else {
+                        mod
+                    }
+                }
+            cellMod.padding(horizontal = 9.dp, vertical = 9.5.dp)
+        }
+    }
+
+    if (isCurrentAccount && !isSelected && onSelect != null) {
+        baseModifier = baseModifier.clickable { onSelect() }
+    } else if (isPaceSupported && paceInfo != null && onWeeklyClick != null) {
+        baseModifier = baseModifier.clickable { onWeeklyClick(paceInfo) }
+    }
+
+    Column(
+        modifier = baseModifier,
+        verticalArrangement = Arrangement.spacedBy(if (isSpecial) 5.5.dp else 5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.weight(1f, fill = false)
+            ) {
+                val displayTitle = L10n.localizeQuotaTitle(title)
+                if (isCarbon) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(brush = Brush.horizontalGradient(carbonTitleColors))) {
+                                append(displayTitle)
+                            }
+                        },
+                        fontSize = 11.5.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = CompactTextStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Text(
+                        text = displayTitle,
+                        color = if (isArgon) argonAccent else colors.textSecondary,
+                        fontSize = if (isSpecial) 11.5.sp else 11.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = if (isSpecial) FontWeight.SemiBold else FontWeight.Medium,
+                        style = CompactTextStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = L10n.formatPercent(percent, decimals = 1),
+                color = color,
+                fontSize = 12.sp,
+                lineHeight = 13.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                style = CompactTextStyle
+            )
+        }
+
+        // Mini progress bar with quota pace cursor
+        val hasCursor = isPaceSupported && showPaceCursor && paceInfo != null
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (hasCursor) 7.5.dp else 4.5.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            // Track base
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.5.dp)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            isCarbon -> Color(0xFF6366F1).copy(alpha = if (colors.isDark) 0.18f else 0.14f)
+                            isArgon -> Color(0xFFFF9F0A).copy(alpha = if (colors.isDark) 0.16f else 0.18f)
+                            else -> colors.border.copy(alpha = 0.5f)
+                        }
+                    )
+            ) {
+                val fillModifier = Modifier
+                    .fillMaxWidth(fraction = (percent / 100.0).toFloat().coerceIn(0f, 1f))
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                Box(
+                    modifier = when {
+                        isCarbon && !isDanger -> {
+                            fillModifier.background(Brush.horizontalGradient(colors = carbonAuroraColors))
+                        }
+                        isArgon && !isDanger -> {
+                            fillModifier.background(
+                                Brush.horizontalGradient(
+                                    colors = listOf(Color(0xFFFF9F0A), Color(0xFFFFD60A))
+                                )
+                            )
+                        }
+                        else -> {
+                            fillModifier.background(color)
+                        }
+                    }
+                )
+            }
+
+            // Vertical Pace Cursor Needle
+            if (hasCursor) {
+                val expectedFrac = (paceInfo.expectedRemainingPercent / 100.0).toFloat().coerceIn(0f, 1f)
+                val needleColor = if (paceInfo.isOverPacing) Color(0xFFFF9F0A) else Color.White.copy(alpha = 0.92f)
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(7.5.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    val maxW = maxWidth
+                    val needleOffset = (maxW * expectedFrac - 0.75.dp).coerceIn(0.dp, (maxW - 1.5.dp).coerceAtLeast(0.dp))
+                    Box(
+                        modifier = Modifier
+                            .padding(start = needleOffset)
+                            .size(width = 1.5.dp, height = 7.5.dp)
+                            .clip(RoundedCornerShape(0.75.dp))
+                            .background(needleColor)
+                    )
+                }
+            }
+        }
+
+        // Countdown & reset description
+        val displayText = bucket?.resetCountdownDisplay?.takeIf { it.isNotBlank() } ?: "配额充足".loc
+        Text(
+            text = displayText,
+            color = if (displayText == "配额充足".loc) colors.textMuted.copy(alpha = 0.7f) else colors.textSecondary,
+            fontSize = 9.5.sp,
+            lineHeight = 11.sp,
+            style = CompactTextStyle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun WeeklyPaceDetailDialog(
+    title: String,
+    info: com.antigravity.mobile.data.model.WeeklyPaceInfo,
+    bucket: CockpitQuotaBucket? = null,
+    onDismiss: () -> Unit
+) {
+    val colors = AntigravityTheme.colors
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(if (info.isOverPacing) Color(0xFFFF9F0A) else colors.accentGreen)
+                )
+                Text(
+                    text = "${L10n.localizeQuotaTitle(title)} 消耗节奏分析".loc,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 状态卡片
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (info.isOverPacing) Color(0xFFFF9F0A).copy(alpha = 0.12f)
+                            else colors.accentGreen.copy(alpha = 0.12f)
+                        )
+                        .border(
+                            1.dp,
+                            if (info.isOverPacing) Color(0xFFFF9F0A).copy(alpha = 0.35f)
+                            else colors.accentGreen.copy(alpha = 0.35f),
+                            RoundedCornerShape(10.dp)
+                        )
+                        .padding(12.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (info.isOverPacing) "⚠️ 消耗偏快 (超速透支)".loc else "✅ 节奏健康 (额度充裕)".loc,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (info.isOverPacing) Color(0xFFFF9F0A) else colors.accentGreen
+                        )
+                        Text(
+                            text = if (info.isOverPacing) {
+                                "当前额度已消耗 ${String.format(Locale.US, "%.1f%%", info.usedPercent)}，快于 ${info.windowLabel}时间匀速基准线 (${String.format(Locale.US, "%.1f%%", info.expectedUsedPercent)})。若保持此速率可能在周期结束前提前耗尽。".loc
+                            } else {
+                                "当前额度已消耗 ${String.format(Locale.US, "%.1f%%", info.usedPercent)}，低于或符合 ${info.windowLabel}时间匀速基准线 (${String.format(Locale.US, "%.1f%%", info.expectedUsedPercent)})。剩余额度充足，无需担心断粮。".loc
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+
+                // 数值对比明细表
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceVariant.copy(alpha = 0.6f))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PaceDetailRow("当前实际剩余".loc, String.format(Locale.US, "%.1f%%", info.actualRemainingPercent), colors.textPrimary)
+                    PaceDetailRow("当前实际已用".loc, String.format(Locale.US, "%.1f%%", info.usedPercent), colors.textPrimary)
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.border.copy(alpha = 0.4f))
+                    PaceDetailRow("${info.windowLabel}匀速应剩 (游标位)".loc, String.format(Locale.US, "%.1f%%", info.expectedRemainingPercent), colors.textSecondary)
+                    PaceDetailRow("${info.windowLabel}匀速应耗基准".loc, String.format(Locale.US, "%.1f%%", info.expectedUsedPercent), colors.textSecondary)
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.border.copy(alpha = 0.4f))
+                    PaceDetailRow(
+                        label = "节奏差值 (实际 - 理论)".loc,
+                        value = (if (info.paceDeltaPercent >= 0) "+" else "") + String.format(Locale.US, "%.1f%%", info.paceDeltaPercent),
+                        color = if (info.isOverPacing) Color(0xFFFF9F0A) else colors.accentGreen
+                    )
+                    PaceDetailRow("重置倒计时".loc, info.resetCountdownDisplay, colors.textSecondary)
+                    if (bucket != null && (bucket.estCycleUsedTokens > 0L || bucket.estReliable)) {
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.border.copy(alpha = 0.4f))
+                        if (bucket.estCycleUsedTokens > 0L) {
+                            PaceDetailRow(
+                                label = when (L10n.currentLang) {
+                                    L10n.AppLang.EN -> "Observed Cycle Used"
+                                    L10n.AppLang.JA -> "今周期の観測消費量"
+                                    L10n.AppLang.TR -> "Dönemde Gözlenen Kullanım"
+                                    L10n.AppLang.ZH_HANT -> "本週期觀測已耗"
+                                    L10n.AppLang.ZH -> "本周期观测已耗"
+                                },
+                                value = "~${formatTokensCompact(bucket.estCycleUsedTokens)}",
+                                color = colors.textPrimary
+                            )
+                        }
+                        if (bucket.estReliable && bucket.estRemainingTokens > 0L) {
+                            PaceDetailRow(
+                                label = when (L10n.currentLang) {
+                                    L10n.AppLang.EN -> "Estimated Remaining"
+                                    L10n.AppLang.JA -> "残り推定トークン"
+                                    L10n.AppLang.TR -> "Tahmini Kalan"
+                                    L10n.AppLang.ZH_HANT -> "本週期估算約剩"
+                                    L10n.AppLang.ZH -> "本周期估算约剩"
+                                },
+                                value = "~${formatTokensCompact(bucket.estRemainingTokens)}",
+                                color = colors.accentBlue
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("知道了".loc, fontWeight = FontWeight.SemiBold, color = colors.accentBlue)
+            }
+        },
+        containerColor = colors.surface
+    )
+}
+
+@Composable
+private fun PaceDetailRow(label: String, value: String, color: Color) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = AntigravityTheme.colors.textSecondary,
+            modifier = Modifier.weight(1f).padding(end = 8.dp)
+        )
+        Text(
+            text = value,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = color,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutoSwitchCollapsibleCard() {
+    val colors = AntigravityTheme.colors
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var state by remember { mutableStateOf<AutoSwitchResponse?>(null) }
+    var isSaving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        ApiClient.defaultInstance?.fetchAutoSwitchConfig()?.onSuccess {
+            state = it
+        }
+    }
+
+    fun updatePatch(patch: kotlinx.serialization.json.JsonObject) {
+        scope.launch {
+            isSaving = true
+            errorMsg = null
+            val res = ApiClient.defaultInstance?.updateAutoSwitchConfig(patch)
+            res?.onSuccess { state = it }?.onFailure { errorMsg = it.message }
+            isSaving = false
+        }
+    }
+
+    val cfg = state?.config ?: AutoSwitchConfig()
+    val statusText = when (state?.status?.state) {
+        "watching" -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "Watching"
+            L10n.AppLang.JA -> "監視中"
+            L10n.AppLang.TR -> "İzleniyor"
+            L10n.AppLang.ZH_HANT -> "監控中"
+            L10n.AppLang.ZH -> "监控中"
+        }
+        "pending_debounce" -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "Pending"
+            L10n.AppLang.JA -> "確認中"
+            L10n.AppLang.TR -> "Bekliyor"
+            L10n.AppLang.ZH_HANT -> "防抖確認"
+            L10n.AppLang.ZH -> "防抖确认"
+        }
+        "cooldown" -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "Cooldown"
+            L10n.AppLang.JA -> "クールダウン"
+            L10n.AppLang.TR -> "Bekleme Süresi"
+            L10n.AppLang.ZH_HANT -> "冷卻中"
+            L10n.AppLang.ZH -> "冷却中"
+        }
+        "waiting_idle" -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "Waiting Idle"
+            L10n.AppLang.JA -> "待機中"
+            L10n.AppLang.TR -> "Boşta Bekliyor"
+            L10n.AppLang.ZH_HANT -> "等待閒置"
+            L10n.AppLang.ZH -> "等待空闲"
+        }
+        "no_candidates" -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "No Backup"
+            L10n.AppLang.JA -> "候補なし"
+            L10n.AppLang.TR -> "Yedek Yok"
+            L10n.AppLang.ZH_HANT -> "無可用備號"
+            L10n.AppLang.ZH -> "无可用备号"
+        }
+        "switched" -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "Switched"
+            L10n.AppLang.JA -> "切替済"
+            L10n.AppLang.TR -> "Değiştirildi"
+            L10n.AppLang.ZH_HANT -> "已切換"
+            L10n.AppLang.ZH -> "已切换"
+        }
+        "error" -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "Error"
+            L10n.AppLang.JA -> "エラー"
+            L10n.AppLang.TR -> "Hata"
+            L10n.AppLang.ZH_HANT -> "切換異常"
+            L10n.AppLang.ZH -> "切换异常"
+        }
+        else -> when (L10n.currentLang) {
+            L10n.AppLang.EN -> "Off"
+            L10n.AppLang.JA -> "オフ"
+            L10n.AppLang.TR -> "Kapalı"
+            L10n.AppLang.ZH_HANT -> "已關閉"
+            L10n.AppLang.ZH -> "已关闭"
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surface)
+            .border(0.5.dp, colors.border, RoundedCornerShape(14.dp))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 13.dp, vertical = 11.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = when (L10n.currentLang) {
+                        L10n.AppLang.EN -> "Threshold Auto-Switch"
+                        L10n.AppLang.JA -> "しきい値自動アカウント切替"
+                        L10n.AppLang.TR -> "Eşikli Otomatik Geçiş"
+                        L10n.AppLang.ZH_HANT -> "閾值自動切換帳號"
+                        L10n.AppLang.ZH -> "阈值自动切号"
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(
+                            if (cfg.enabled) colors.accentGreen.copy(alpha = 0.14f)
+                            else colors.textMuted.copy(alpha = 0.14f)
+                        )
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = statusText,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (cfg.enabled) colors.accentGreen else colors.textMuted
+                    )
+                }
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = null,
+                tint = colors.textMuted,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
+        if (expanded) {
+            HorizontalDivider(color = colors.border, thickness = 0.5.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(13.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = when (L10n.currentLang) {
+                            L10n.AppLang.EN -> "Enable Auto-Switch"
+                            L10n.AppLang.JA -> "自動切替を有効にする"
+                            L10n.AppLang.TR -> "Otomatik Geçişi Etkinleştir"
+                            L10n.AppLang.ZH_HANT -> "啟用閾值自動切換"
+                            L10n.AppLang.ZH -> "启用阈值自动切换"
+                        },
+                        fontSize = 13.sp,
+                        color = colors.textPrimary
+                    )
+                    Switch(
+                        checked = cfg.enabled,
+                        enabled = !isSaving,
+                        onCheckedChange = { checked ->
+                            updatePatch(buildJsonObject { put("enabled", checked) })
+                        }
+                    )
+                }
+
+                // Target bucket chips
+                Text(
+                    text = when (L10n.currentLang) {
+                        L10n.AppLang.EN -> "Monitored Bucket"
+                        L10n.AppLang.JA -> "監視バケット"
+                        L10n.AppLang.TR -> "İzlenen Kota Havuzu"
+                        L10n.AppLang.ZH_HANT -> "監控額度維度"
+                        L10n.AppLang.ZH -> "监控额度维度"
+                    },
+                    fontSize = 11.5.sp,
+                    color = colors.textSecondary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "gemini_5h" to "Gemini · 5h",
+                        "gemini_weekly" to "Gemini · Weekly",
+                        "claude_5h" to "Claude · 5h",
+                        "claude_weekly" to "Claude · Weekly"
+                    ).forEach { (key, label) ->
+                        val active = cfg.targetBucket == key
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) colors.accentBlue.copy(alpha = 0.15f) else colors.surfaceVariant.copy(alpha = 0.55f))
+                                .border(0.8.dp, if (active) colors.accentBlue else colors.border, RoundedCornerShape(8.dp))
+                                .clickable(enabled = !isSaving) {
+                                    updatePatch(buildJsonObject { put("target_bucket", key) })
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = L10n.localizeQuotaTitle(label),
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) colors.accentBlue else colors.textSecondary
+                            )
+                        }
+                    }
+                }
+
+                // Threshold chips
+                Text(
+                    text = when (L10n.currentLang) {
+                        L10n.AppLang.EN -> "Switch Below Remaining (%)"
+                        L10n.AppLang.JA -> "残量しきい値 (%)"
+                        L10n.AppLang.TR -> "Kalan Şunun Altına Düşünce Geç (%)"
+                        L10n.AppLang.ZH_HANT -> "剩餘低於閾值時切換"
+                        L10n.AppLang.ZH -> "剩余低于阈值时切换"
+                    },
+                    fontSize = 11.5.sp,
+                    color = colors.textSecondary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(5, 10, 15, 20, 30).forEach { pct ->
+                        val active = cfg.thresholdPercent.roundToInt() == pct
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) colors.accentOrange.copy(alpha = 0.16f) else colors.surfaceVariant.copy(alpha = 0.55f))
+                                .border(0.8.dp, if (active) colors.accentOrange else colors.border, RoundedCornerShape(8.dp))
+                                .clickable(enabled = !isSaving) {
+                                    updatePatch(buildJsonObject { put("threshold_percent", pct.toDouble()) })
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "≤$pct%",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) colors.accentOrange else colors.textSecondary
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = when (L10n.currentLang) {
+                                L10n.AppLang.EN -> "Wait Until Idle"
+                                L10n.AppLang.JA -> "実行完了まで待機"
+                                L10n.AppLang.TR -> "Boşta Olana Kadar Bekle"
+                                L10n.AppLang.ZH_HANT -> "僅在閒置時切換"
+                                L10n.AppLang.ZH -> "仅在空闲时切换"
+                            },
+                            fontSize = 12.5.sp,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = when (L10n.currentLang) {
+                                L10n.AppLang.EN -> "Avoid restarting IDE while a task is running"
+                                L10n.AppLang.JA -> "タスク実行中の IDE 再起動を防止します"
+                                L10n.AppLang.TR -> "Görev çalışırken IDE'nin yeniden başlatılmasını önler"
+                                L10n.AppLang.ZH_HANT -> "避免在任務執行中重新啟動 Antigravity"
+                                L10n.AppLang.ZH -> "避免在任务执行中重启 Antigravity"
+                            },
+                            fontSize = 11.sp,
+                            color = colors.textMuted
+                        )
+                    }
+                    Switch(
+                        checked = cfg.waitUntilIdle,
+                        enabled = !isSaving,
+                        onCheckedChange = { checked ->
+                            updatePatch(buildJsonObject { put("wait_until_idle", checked) })
+                        }
+                    )
+                }
+
+                state?.status?.reason?.takeIf { it.isNotBlank() }?.let { reason ->
+                    Text(
+                        text = reason,
+                        fontSize = 11.sp,
+                        color = colors.textMuted
+                    )
+                }
+                errorMsg?.let { err ->
+                    Text(
+                        text = err,
+                        fontSize = 11.sp,
+                        color = colors.accentRed
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IosSwitchButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = AntigravityTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val animatedAlpha by animateFloatAsState(
+        targetValue = if (isPressed) 0.65f else 1f,
+        label = "iosSwitchButtonAlpha"
+    )
+
+    Box(
+        modifier = modifier
+            .graphicsLayer { alpha = animatedAlpha }
+            .clip(CircleShape)
+            .background(colors.accentBlue)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null, // Authentic iOS touch feedback: smooth opacity fade, no Android ink ripple
+                onClick = onClick
+            )
+            .padding(horizontal = 10.dp, vertical = 3.5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "切换".loc,
+            color = Color.White,
+            fontSize = 11.sp,
+            lineHeight = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.2).sp,
+            style = CompactTextStyle
+        )
+    }
+}
+
+private fun maskEmail(email: String): String {
+    val parts = email.split("@")
+    if (parts.size != 2) return email
+    val local = parts[0]
+    val domain = parts[1]
+
+    val maskedLocal = if (local.length <= 2) {
+        "${local.first()}*"
+    } else {
+        "${local.first()}${local.drop(1).dropLast(1).map { '*' }.joinToString("")}${local.last()}"
+    }
+
+    val dotIdx = domain.lastIndexOf('.')
+    if (dotIdx > 0) {
+        val domainName = domain.substring(0, dotIdx)
+        val domainExt = domain.substring(dotIdx)
+        val maskedDomain = if (domainName.length <= 2) {
+            "${domainName.first()}*"
+        } else {
+            "${domainName.first()}${domainName.drop(1).dropLast(1).map { '*' }.joinToString("")}${domainName.last()}"
+        }
+        return "$maskedLocal@$maskedDomain$domainExt"
+    }
+    return "$maskedLocal@$domain"
+}
+

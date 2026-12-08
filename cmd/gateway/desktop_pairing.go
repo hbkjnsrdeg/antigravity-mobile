@@ -1,0 +1,474 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+
+	"antigravity-mobile/internal/i18n"
+	"antigravity-mobile/internal/proxy"
+)
+
+type desktopPairingCopy struct {
+	htmlLang       string
+	pageTitle      string
+	heading        string
+	desc           string
+	placeholder    string
+	submit         string
+	hint           string
+	errEmpty       string
+	errHttpPrefix  string
+	errExpired     string
+}
+
+func desktopPairingCopyFor(lang string) desktopPairingCopy {
+	switch i18n.NormalizeLang(lang) {
+	case i18n.LangZh:
+		return desktopPairingCopy{
+			htmlLang:      "zh-CN",
+			pageTitle:     "Multigravity - 设备配对",
+			heading:       "需要配对此设备",
+			desc:          `网关已开启局域网 / 公网访问验证。请输入配对码或配对链接（<code>agy://pair?...&amp;code=...</code>）后继续使用桌面工作台。`,
+			placeholder:   "配对码 / 配对链接",
+			submit:        "配对并进入",
+			hint:          "配对码可在运行网关的电脑终端查看（二维码下方），或在已配对的手机客户端中生成。",
+			errEmpty:      "请输入有效的配对码或配对链接",
+			errHttpPrefix: "配对失败 (HTTP ",
+			errExpired:    "配对失败，请检查配对码是否过期",
+		}
+	case i18n.LangZhHant:
+		return desktopPairingCopy{
+			htmlLang:      "zh-Hant",
+			pageTitle:     "Multigravity - 裝置配對",
+			heading:       "需要配對此裝置",
+			desc:          `閘道已開啟區域網路 / 公網存取驗證。請輸入配對碼或配對連結（<code>agy://pair?...&amp;code=...</code>）後繼續使用桌面工作台。`,
+			placeholder:   "配對碼 / 配對連結",
+			submit:        "配對並進入",
+			hint:          "配對碼可在執行閘道的電腦終端機檢視（QR Code 下方），或在已配對的手機用戶端中產生。",
+			errEmpty:      "請輸入有效的配對碼或配對連結",
+			errHttpPrefix: "配對失敗 (HTTP ",
+			errExpired:    "配對失敗，請檢查配對碼是否過期",
+		}
+	case i18n.LangJa:
+		return desktopPairingCopy{
+			htmlLang:      "ja",
+			pageTitle:     "Multigravity - デバイスのペアリング",
+			heading:       "このデバイスをペアリング",
+			desc:          `ゲートウェイで LAN / リモート認証が有効です。ペアリングコードまたはリンク（<code>agy://pair?...&amp;code=...</code>）を入力して続行してください。`,
+			placeholder:   "ペアリングコード / リンク",
+			submit:        "ペアリングして開始",
+			hint:          "ペアリングコードはゲートウェイを起動した PC のターミナル（QR コード下）、またはペアリング済みスマホアプリから確認できます。",
+			errEmpty:      "有効なペアリングコードまたはリンクを入力してください",
+			errHttpPrefix: "ペアリングに失敗しました (HTTP ",
+			errExpired:    "ペアリングに失敗しました。コードの有効期限を確認してください。",
+		}
+	case i18n.LangTr:
+		return desktopPairingCopy{
+			htmlLang:      "tr",
+			pageTitle:     "Multigravity - Cihaz Eşleştirme",
+			heading:       "Bu Cihazı Eşleştir",
+			desc:          `Gateway yerel ağ / uzak erişim doğrulaması etkin. Masaüstü çalışma alanına devam etmek için eşleştirme kodunu veya bağlantısını (<code>agy://pair?...&amp;code=...</code>) girin.`,
+			placeholder:   "Eşleştirme kodu / bağlantısı",
+			submit:        "Eşleştir ve Devam Et",
+			hint:          "Eşleştirme kodunu mgy'nin çalıştığı terminalde (QR kodun altında) görebilir veya eşleştirilmiş mobil uygulamadan oluşturabilirsiniz.",
+			errEmpty:      "Lütfen geçerli bir eşleştirme kodu veya bağlantısı girin",
+			errHttpPrefix: "Eşleştirme başarısız (HTTP ",
+			errExpired:    "Eşleştirme başarısız. Kodun süresinin dolup dolmadığını kontrol edin.",
+		}
+	default:
+		return desktopPairingCopy{
+			htmlLang:      "en",
+			pageTitle:     "Multigravity - Device Pairing",
+			heading:       "Pair This Device",
+			desc:          `Gateway LAN / remote authentication is enabled. Enter a pairing code or link (<code>agy://pair?...&amp;code=...</code>) to continue to the desktop workbench.`,
+			placeholder:   "Pairing code / link",
+			submit:        "Pair & Continue",
+			hint:          "Find the pairing code in the terminal running mgy (below the QR code) or generate one from a paired mobile app.",
+			errEmpty:      "Please enter a valid pairing code or link",
+			errHttpPrefix: "Pairing failed (HTTP ",
+			errExpired:    "Pairing failed. Check whether the code has expired.",
+		}
+	}
+}
+
+func renderDesktopPairingHTML(lang string) string {
+	c := desktopPairingCopyFor(lang)
+	curLang := i18n.NormalizeLang(lang)
+	if curLang == "" {
+		curLang = i18n.LangEn
+	}
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="%s">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=4" />
+<style>
+  :root { color-scheme: light dark; --bg:#f5f5f7; --card:#fff; --fg:#1d1d1f; --sub:#6e6e73; --line:#d2d2d7; --accent:#0a84ff; --err:#d70015; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#131313; --card:#1e1e20; --fg:#f5f5f7; --sub:#98989f; --line:#38383a; --err:#ff6961; } }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--fg);
+         font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang TC","PingFang SC","Hiragino Sans","Microsoft JhengHei","Microsoft YaHei",sans-serif; }
+  .card { width:min(440px,92vw); background:var(--card); border:1px solid var(--line); border-radius:16px; padding:28px; position:relative; }
+  .lang-bar { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin:-8px 0 12px; font-size:12px; }
+  .lang-bar button { width:auto; margin:0; padding:3px 8px; font-size:12px; font-weight:500; border-radius:6px; background:transparent; color:var(--sub); border:1px solid transparent; cursor:pointer; }
+  .lang-bar button.active { color:var(--fg); border-color:var(--line); }
+  h1 { font-size:20px; margin:0 0 6px; }
+  p { margin:0 0 18px; font-size:13.5px; line-height:1.55; color:var(--sub); }
+  input { width:100%%; padding:11px 12px; font-size:15px; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--fg); font-family:ui-monospace,Menlo,monospace; }
+  input:focus { outline:2px solid var(--accent); outline-offset:-1px; }
+  button.primary { width:100%%; margin-top:14px; padding:11px; font-size:15px; font-weight:600; border:0; border-radius:10px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.primary:disabled { opacity:.55; cursor:default; }
+  #err { margin-top:12px; font-size:13px; color:var(--err); min-height:1em; }
+  .hint { margin-top:16px; font-size:12px; color:var(--sub); }
+  code { font-family:ui-monospace,Menlo,monospace; }
+</style>
+</head>
+<body>
+<form class="card" id="f" autocomplete="off">
+  <div class="lang-bar" aria-label="Language">
+    <button type="button" data-lang="en">English</button>
+    <button type="button" data-lang="ja">日本語</button>
+    <button type="button" data-lang="tr">Türkçe</button>
+    <button type="button" data-lang="zh">简体中文</button>
+    <button type="button" data-lang="zh-Hant">繁體中文</button>
+  </div>
+  <h1>%s</h1>
+  <p>%s</p>
+  <input id="code" placeholder="%s" autofocus spellcheck="false">
+  <button class="primary" id="btn" type="submit">%s</button>
+  <div id="err" role="alert"></div>
+  <div class="hint">%s</div>
+</form>
+<script>
+(function () {
+  var curLang = %q;
+  document.querySelectorAll(".lang-bar button[data-lang]").forEach(function (b) {
+    if (b.getAttribute("data-lang") === curLang) b.classList.add("active");
+    b.addEventListener("click", function () {
+      var l = b.getAttribute("data-lang");
+      document.cookie = "mgy_lang=" + l + "; Path=/; Max-Age=31536000; SameSite=Lax";
+      try { localStorage.setItem("antigravity_language", l === "zh" ? "zh-CN" : l); } catch (_) {}
+      location.reload();
+    });
+  });
+  var input = document.getElementById("code"), err = document.getElementById("err"), btn = document.getElementById("btn");
+  var qs = new URLSearchParams(location.search);
+  var pre = qs.get("pair_code") || qs.get("code");
+  if (pre) { input.value = pre; history.replaceState({}, "", location.pathname + location.hash); }
+  function deviceKey() {
+    try {
+      var k = localStorage.getItem("agy_device_key");
+      if (!k) {
+        k = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2));
+        if (k.length < 16) k += "0000000000000000";
+        localStorage.setItem("agy_device_key", k);
+      }
+      return k;
+    } catch (_) { return ""; }
+  }
+  function parse(raw) {
+    raw = (raw || "").trim();
+    if (raw.indexOf("agy://") === 0) {
+      var m = raw.match(/[?&]code=([A-Za-z0-9_-]+)/);
+      if (m) return m[1];
+    }
+    return raw;
+  }
+  document.getElementById("f").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var code = parse(input.value);
+    if (!code) { err.textContent = %q; return; }
+    btn.disabled = true; err.textContent = "";
+    fetch("/api/v1/auth/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairing_code: code, device_name: "Web Browser (Desktop)", platform: "web", device_key: deviceKey() })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) throw new Error(d.error || (%q + r.status + ")"));
+        try { localStorage.setItem("agy_device_id", d.device_id || ""); } catch (_) {}
+        location.replace("/");
+      });
+    }).catch(function (ex) {
+      err.textContent = ex.message || %q;
+      btn.disabled = false;
+    });
+  });
+})();
+</script>
+</body>
+</html>`, c.htmlLang, c.pageTitle, c.heading, c.desc, c.placeholder, c.submit, c.hint, curLang, c.errEmpty, c.errHttpPrefix, c.errExpired)
+}
+
+func serveDesktopPairingPage(w http.ResponseWriter, r *http.Request) {
+	lang := proxy.ResolveDesktopLang(r)
+	body := []byte(renderDesktopPairingHTML(lang))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Vary", "Cookie, Accept-Language")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func renderDesktopRelayShellHTML(lang string) string {
+	c := desktopPairingCopyFor(lang)
+	curLang := i18n.NormalizeLang(lang)
+	if curLang == "" {
+		curLang = i18n.LangEn
+	}
+	loadingTitle := "Connecting to Workbench..."
+	loadingDesc := "Loading the desktop workbench over your end-to-end encrypted relay channel."
+	retryLabel := "Retry"
+	repairLabel := "Re-pair Browser"
+	switch curLang {
+	case i18n.LangZh:
+		loadingTitle = "正在通过端到端加密通道加载工作台…"
+		loadingDesc = "所有会话内容与指令均在浏览器本地加解密，中继节点无法读取明文。"
+		retryLabel = "重试"
+		repairLabel = "重新配对"
+	case i18n.LangZhHant:
+		loadingTitle = "正在透過端到端加密通道載入工作台…"
+		loadingDesc = "所有對話內容與指令皆在瀏覽器本地加解密，中繼節點無法讀取明文。"
+		retryLabel = "重試"
+		repairLabel = "重新配對"
+	case i18n.LangJa:
+		loadingTitle = "E2EE 暗号化チャネルでワークベンチを読み込み中…"
+		loadingDesc = "会話や操作はすべてブラウザ内でエンドツーエンド暗号化されます。"
+		retryLabel = "再試行"
+		repairLabel = "再ペアリング"
+	case i18n.LangTr:
+		loadingTitle = "Çalışma Alanına Bağlanılıyor…"
+		loadingDesc = "Masaüstü çalışma alanı uçtan uca şifreli (E2EE) Relay kanalı üzerinden yükleniyor."
+		retryLabel = "Tekrar Dene"
+		repairLabel = "Tarayıcıyı Yeniden Eşleştir"
+	}
+
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="%s">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>%s</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=4" />
+<script src="/js/e2ee.js?v=3"></script>
+<style>
+  :root { color-scheme: light dark; --bg:#f5f6f8; --card:#fff; --fg:#18181b; --sub:#64748b; --line:#e2e8f0; --accent:#4f46e5; --err:#dc2626; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#171a21; --fg:#f1f5f9; --sub:#94a3b8; --line:#272c38; --accent:#6366f1; --err:#f87171; } }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; background:var(--bg); color:var(--fg);
+         font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang TC","PingFang SC","Hiragino Sans","Microsoft JhengHei","Microsoft YaHei",sans-serif; }
+  .card { width:min(440px,100%%); background:var(--card); border:1px solid var(--line); border-radius:16px; padding:28px; position:relative; }
+  .lang-bar { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin:-8px 0 12px; font-size:12px; }
+  .lang-bar button { width:auto; margin:0; padding:3px 8px; font-size:12px; font-weight:500; border-radius:6px; background:transparent; color:var(--sub); border:1px solid transparent; cursor:pointer; }
+  .lang-bar button.active { color:var(--fg); border-color:var(--line); }
+  h1 { font-size:20px; margin:0 0 8px; }
+  p { margin:0 0 18px; font-size:13.5px; line-height:1.55; color:var(--sub); }
+  .spinner { width:26px; height:26px; border:2.5px solid var(--line); border-top-color:var(--accent); border-radius:50%%; animation:spin .8s linear infinite; margin-bottom:14px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .hidden { display:none !important; }
+  input { width:100%%; padding:11px 12px; font-size:15px; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--fg); font-family:ui-monospace,Menlo,monospace; }
+  input:focus { outline:2px solid var(--accent); outline-offset:-1px; }
+  button.primary { width:100%%; margin-top:14px; padding:11px; font-size:15px; font-weight:600; border:0; border-radius:10px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.primary:disabled { opacity:.55; cursor:default; }
+  .row { display:flex; gap:10px; margin-top:14px; }
+  .row button { flex:1 1 auto; margin-top:0; }
+  button.secondary { padding:11px; font-size:14px; font-weight:600; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--fg); cursor:pointer; }
+  #err, #bootErr { margin-top:12px; font-size:13px; color:var(--err); min-height:1em; word-break:break-word; }
+  .hint { margin-top:16px; font-size:12px; color:var(--sub); }
+  code { font-family:ui-monospace,Menlo,monospace; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="lang-bar" aria-label="Language">
+    <button type="button" data-lang="en">English</button>
+    <button type="button" data-lang="ja">日本語</button>
+    <button type="button" data-lang="tr">Türkçe</button>
+    <button type="button" data-lang="zh">简体中文</button>
+    <button type="button" data-lang="zh-Hant">繁體中文</button>
+  </div>
+
+  <div id="bootView" class="hidden">
+    <div id="bootSpin" class="spinner"></div>
+    <h1>%s</h1>
+    <p>%s</p>
+    <div id="bootErr" role="alert"></div>
+    <div id="bootActions" class="row hidden">
+      <button type="button" class="primary" id="retryBootBtn">%s</button>
+      <button type="button" class="secondary" id="repairBtn">%s</button>
+    </div>
+  </div>
+
+  <form id="pairForm" class="hidden" autocomplete="off">
+    <h1>%s</h1>
+    <p>%s</p>
+    <input id="code" placeholder="%s" autofocus spellcheck="false">
+    <button class="primary" id="btn" type="submit">%s</button>
+    <div id="err" role="alert"></div>
+    <div class="hint">%s</div>
+  </form>
+</div>
+<script>
+(function () {
+  var curLang = %q;
+  document.querySelectorAll(".lang-bar button[data-lang]").forEach(function (b) {
+    if (b.getAttribute("data-lang") === curLang) b.classList.add("active");
+    b.addEventListener("click", function () {
+      var l = b.getAttribute("data-lang");
+      document.cookie = "mgy_lang=" + l + "; Path=/; Max-Age=31536000; SameSite=Lax" + (location.protocol === "https:" ? "; Secure" : "");
+      try { localStorage.setItem("antigravity_language", l === "zh" ? "zh-CN" : l); } catch (_) {}
+      location.reload();
+    });
+  });
+
+  var bootView = document.getElementById("bootView");
+  var bootSpin = document.getElementById("bootSpin");
+  var bootErr = document.getElementById("bootErr");
+  var bootActions = document.getElementById("bootActions");
+  var pairForm = document.getElementById("pairForm");
+  var input = document.getElementById("code"), err = document.getElementById("err"), btn = document.getElementById("btn");
+
+  var qs = new URLSearchParams(location.search);
+  var pre = qs.get("pair_code") || qs.get("code");
+  if (pre) { input.value = pre; history.replaceState({}, "", location.pathname + location.hash); }
+
+  function showPair(msg) {
+    bootView.classList.add("hidden");
+    pairForm.classList.remove("hidden");
+    err.textContent = msg || "";
+    btn.disabled = false;
+    try { input.focus(); } catch (_) {}
+  }
+
+  function showBoot() {
+    pairForm.classList.add("hidden");
+    bootView.classList.remove("hidden");
+    bootSpin.classList.remove("hidden");
+    bootErr.textContent = "";
+    bootActions.classList.add("hidden");
+  }
+
+  function deviceKey() {
+    try {
+      var k = localStorage.getItem("agy_device_key");
+      if (!k || k.length < 16) {
+        k = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).slice(2) + "0000000000000000");
+        localStorage.setItem("agy_device_key", k);
+      }
+      return k;
+    } catch (_) { return ""; }
+  }
+
+  function parse(raw) {
+    raw = (raw || "").trim();
+    if (raw.indexOf("agy://") === 0) {
+      var m = raw.match(/[?&]code=([A-Za-z0-9_-]+)/);
+      if (m) return m[1];
+    }
+    return raw;
+  }
+
+  async function ensureSWReady() {
+    if (!("serviceWorker" in navigator)) return;
+    try {
+      await navigator.serviceWorker.register("/sw.js");
+      if (window.__MGY_E2EE__ && window.__MGY_E2EE__.syncSW) {
+        await window.__MGY_E2EE__.syncSW();
+      }
+    } catch (_) {}
+  }
+
+  async function loadDesktopWorkbench() {
+    showBoot();
+    await ensureSWReady();
+    try {
+      var target = "/desktop" + (location.search || "");
+      var r = await window.fetch(target, { headers: { "Accept": "text/html" } });
+      if (r.status === 401 || r.status === 403) {
+        if (window.__MGY_E2EE__ && window.__MGY_E2EE__.clearCreds) window.__MGY_E2EE__.clearCreds();
+        showPair("");
+        return;
+      }
+      if (r.status === 503) {
+        if (window.__MGY_E2EE__ && window.__MGY_E2EE__.autoHealOnOffline) {
+          var healed = await window.__MGY_E2EE__.autoHealOnOffline();
+          if (healed) return;
+        }
+        throw new Error("Gateway offline (HTTP 503)");
+      }
+      if (!r.ok) {
+        throw new Error("HTTP " + r.status);
+      }
+      var html = await r.text();
+      if (!html || html.indexOf("<") === -1) {
+        throw new Error("Empty desktop document");
+      }
+      document.open();
+      document.write(html);
+      document.close();
+    } catch (ex) {
+      bootSpin.classList.add("hidden");
+      bootErr.textContent = (ex && ex.message) ? ex.message : "Failed to load workbench";
+      bootActions.classList.remove("hidden");
+    }
+  }
+
+  document.getElementById("retryBootBtn").addEventListener("click", loadDesktopWorkbench);
+  document.getElementById("repairBtn").addEventListener("click", function () {
+    if (window.__MGY_E2EE__ && window.__MGY_E2EE__.clearCreds) window.__MGY_E2EE__.clearCreds();
+    showPair("");
+  });
+
+  pairForm.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var code = parse(input.value);
+    if (!code) { err.textContent = %q; return; }
+    btn.disabled = true; err.textContent = "";
+    window.fetch("/api/v1/auth/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairing_code: code, device_name: "Web Browser (Desktop)", platform: "web", device_key: deviceKey() })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) throw new Error(d.error || (%q + r.status + ")"));
+        try { localStorage.setItem("agy_device_id", d.device_id || ""); } catch (_) {}
+        if (window.__MGY_E2EE__ && window.__MGY_E2EE__.syncCredsToPortal && window.__MGY_E2EE__.syncCredsToPortal(true)) {
+          showBoot();
+          return;
+        }
+        loadDesktopWorkbench();
+      });
+    }).catch(function (ex) {
+      err.textContent = (ex && ex.message) || %q;
+      btn.disabled = false;
+    });
+  });
+
+  if (window.__MGY_E2EE__ && window.__MGY_E2EE__.isPortalRedirecting && window.__MGY_E2EE__.isPortalRedirecting()) {
+    showBoot();
+  } else if (window.__MGY_E2EE__ && window.__MGY_E2EE__.getCreds && window.__MGY_E2EE__.getCreds()) {
+    loadDesktopWorkbench();
+  } else {
+    showPair("");
+  }
+})();
+</script>
+</body>
+</html>`, c.htmlLang, c.pageTitle, loadingTitle, loadingDesc, retryLabel, repairLabel, c.heading, c.desc, c.placeholder, c.submit, c.hint, curLang, c.errEmpty, c.errHttpPrefix, c.errExpired)
+}
+
+func serveDesktopRelayShellPage(w http.ResponseWriter, r *http.Request) {
+	lang := proxy.ResolveDesktopLang(r)
+	body := []byte(renderDesktopRelayShellHTML(lang))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Vary", "Cookie, Accept-Language")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}

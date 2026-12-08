@@ -1,0 +1,1700 @@
+package com.antigravity.mobile.ui.components
+
+import com.antigravity.mobile.ui.util.loc
+import android.content.Intent
+import android.net.Uri
+import java.net.URLDecoder
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.TextLayoutResult
+import com.antigravity.mobile.data.service.FileIconResolver
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
+import com.antigravity.mobile.data.service.MathSymbolProcessor
+import com.antigravity.mobile.ui.theme.AppColors
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ParagraphBlockView(
+    text: String,
+    colors: AppColors,
+    onPlanClick: ((String, String) -> Unit)?
+) {
+    val cleanText = replaceHtmlBreaks(text).trim()
+    val segments = remember(cleanText) { parsePlanSegments(cleanText) }
+
+    val bodyScale = if (LocalShareExport.current) 1.0f else LocalMarkdownBodyScale.current
+    val scaledBaseSize = (15f * bodyScale).sp
+    if (segments.size <= 1 && segments.firstOrNull() !is PlanSegment.PlanButton) {
+        RichTextRenderer(
+            text = cleanText,
+            colors = colors,
+            baseFontSize = scaledBaseSize,
+            onPlanClick = onPlanClick
+        )
+    } else {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            segments.forEach { segment ->
+                when (segment) {
+                    is PlanSegment.Text -> {
+                        val trimmed = segment.content.trim()
+                        if (trimmed.isNotEmpty()) {
+                            RichTextRenderer(
+                                text = trimmed,
+                                colors = colors,
+                                baseFontSize = scaledBaseSize,
+                                onPlanClick = onPlanClick
+                            )
+                        }
+                    }
+                    is PlanSegment.PlanButton -> {
+                        PlanButtonView(
+                            title = segment.title,
+                            uri = segment.uri,
+                            colors = colors,
+                            onClick = {
+                                onPlanClick?.invoke(segment.uri, segment.title)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FileIconSvgView(
+    iconName: String,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    SubcomposeAsyncImage(
+        model = ImageRequest.Builder(context)
+            .data("file:///android_asset/file_icons/$iconName.svg")
+            .crossfade(false)
+            .build(),
+        contentDescription = null,
+        modifier = modifier,
+        contentScale = ContentScale.Fit
+    )
+}
+
+internal data class RichTextRenderData(
+    val annotatedString: AnnotatedString,
+    val inlineContent: Map<String, InlineTextContent>
+)
+
+/**
+ * Parses and renders inline markdown formatting:
+ * - Bold: `**text**` or `__text__`
+ * - Italic: `*text*` or `_text_`
+ * - Inline code: `` `code` `` in Desktop Amber (#E5C07B dark / #D97706 light)
+ * - Links: `[text](url)` with inline file icon SVG, compact monospace font, and script filtering
+ * - LaTeX Arrows: `\to` -> `→`, etc.
+ */
+@Composable
+internal fun RichTextRenderer(
+    text: String,
+    colors: AppColors,
+    baseFontSize: TextUnit = 15.sp,
+    baseFontWeight: FontWeight = FontWeight.Normal,
+    onPlanClick: ((String, String) -> Unit)? = null
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val haptic = LocalHapticFeedback.current
+    val isSelectable = LocalMarkdownSelectable.current
+    val isExport = LocalShareExport.current
+    val onLongPress = if (isSelectable) null else LocalMarkdownLongPress.current
+
+    val mathFontSizeSp = baseFontSize.value * 1.04f
+    val complexFormulas = remember(text) { MathSymbolProcessor.complexInlineFormulas(text) }
+    var inlineMathMap by remember(text, mathFontSizeSp, colors.isDark) {
+        val initial: Map<String, RenderedMathFormula> = if (complexFormulas.isEmpty()) {
+            emptyMap()
+        } else {
+            buildMap {
+                for ((latex, isDisplay) in complexFormulas) {
+                    val hit = KaTeXRenderEngine.cached(
+                        latex = latex,
+                        displayMode = isDisplay,
+                        fontSizeSp = mathFontSizeSp,
+                        isDark = colors.isDark
+                    )
+                    if (hit != null) {
+                        put(KaTeXRenderEngine.cacheKey(latex, isDisplay, mathFontSizeSp, colors.isDark), hit)
+                    }
+                }
+            }
+        }
+        mutableStateOf(initial)
+    }
+
+    if (complexFormulas.isNotEmpty() && !isExport) {
+        LaunchedEffect(text, mathFontSizeSp, colors.isDark) {
+            val updated = inlineMathMap.toMutableMap()
+            var changed = false
+            for ((latex, isDisplay) in complexFormulas) {
+                val key = KaTeXRenderEngine.cacheKey(latex, isDisplay, mathFontSizeSp, colors.isDark)
+                if (updated.containsKey(key)) continue
+                val rendered = KaTeXRenderEngine.render(
+                    context = context,
+                    latex = latex,
+                    displayMode = isDisplay,
+                    fontSizeSp = mathFontSizeSp,
+                    density = density.density,
+                    isDark = colors.isDark
+                )
+                if (rendered != null) {
+                    updated[key] = rendered
+                    changed = true
+                }
+            }
+            if (changed) {
+                inlineMathMap = updated
+            }
+        }
+    }
+
+    val renderData = remember(text, colors, baseFontSize, baseFontWeight, inlineMathMap, density.fontScale) {
+        buildRichTextRenderData(
+            rawText = text,
+            colors = colors,
+            baseFontSize = baseFontSize,
+            baseFontWeight = baseFontWeight,
+            inlineMathImages = inlineMathMap,
+            fontScale = density.fontScale
+        )
+    }
+
+    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+
+    Text(
+        text = renderData.annotatedString,
+        modifier = Modifier
+            .registerTextHit(layoutResult)
+            .pointerInput(renderData.annotatedString, onLongPress) {
+            detectTapGestures(
+                onLongPress = onLongPress?.let { cb ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        cb()
+                    }
+                },
+                onTap = { pos ->
+                    var handledLink = false
+                    layoutResult?.let { layout ->
+                        val offset = layout.getOffsetForPosition(pos)
+                        renderData.annotatedString.getStringAnnotations(tag = "URL", start = offset, end = offset)
+                            .firstOrNull()?.let { annotation ->
+                                handledLink = true
+                                val url = annotation.item
+                                val titleAnnotation = renderData.annotatedString.getStringAnnotations(tag = "URL_TITLE", start = offset, end = offset).firstOrNull()
+                                val rawTitle = titleAnnotation?.item?.ifBlank { url.substringAfterLast('/') } ?: url.substringAfterLast('/')
+                                val decodedTitle = try {
+                                    URLDecoder.decode(rawTitle, "UTF-8")
+                                } catch (_: Exception) {
+                                    rawTitle
+                                }
+
+                                val isExternalWeb = isExternalWebUrl(url)
+                                if (isExternalWeb) {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) {
+                                        onPlanClick?.invoke(url, decodedTitle)
+                                    }
+                                    return@let
+                                }
+
+                                // Script and code files do not need to be accessible (safety filter).
+                                // Only inspect decodedTitle when the URL itself has no filename segment, so descriptive
+                                // link labels mentioning a source filename don't block opening .html / .md / .pdf targets.
+                                val urlHasFileName = FileIconResolver.extractFileNameFromUri(url).isNotEmpty()
+                                if (FileIconResolver.isScriptFile(url) || (!urlHasFileName && FileIconResolver.isScriptFile(decodedTitle))) {
+                                    return@let
+                                }
+
+                                if (url.startsWith("sidecar://")) {
+                                    if (onPlanClick != null) {
+                                        onPlanClick(url, decodedTitle)
+                                    } else {
+                                        val resolved = resolveSidecarGatewayUrl(url)
+                                        if (resolved != null) {
+                                            try {
+                                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(resolved)).apply {
+                                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                                }
+                                                context.startActivity(intent)
+                                            } catch (_: Exception) {}
+                                        }
+                                    }
+                                } else if (onPlanClick != null && FileIconResolver.isAccessibleDocument(url)) {
+                                    onPlanClick(url, decodedTitle)
+                                } else if (url.startsWith("http://") || url.startsWith("https://")) {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) {
+                                        onPlanClick?.invoke(url, decodedTitle)
+                                    }
+                                } else if (onPlanClick != null && !FileIconResolver.isScriptFile(url)) {
+                                    onPlanClick(url, decodedTitle)
+                                }
+                            }
+                    }
+                    if (!handledLink && onLongPress != null) {
+                        focusManager.clearFocus()
+                    }
+                }
+            )
+        },
+        style = TextStyle(
+            color = colors.textPrimary,
+            fontSize = baseFontSize,
+            fontWeight = baseFontWeight,
+            lineHeight = (baseFontSize.value * 1.45f).sp
+        ),
+        inlineContent = renderData.inlineContent,
+        onTextLayout = { layoutResult = it }
+    )
+}
+
+internal fun unwrapBacktickBold(text: String): String {
+    if (!text.contains('`') || !text.contains("**")) return text
+    val segments = splitCodeSpans(text)
+    val sb = java.lang.StringBuilder()
+    for ((content, isCode) in segments) {
+        if (!isCode) {
+            sb.append(content)
+        } else {
+            val trimmed = content.trim('`')
+            val innerTrimmed = trimmed.trim(' ', '\t')
+            if (innerTrimmed.startsWith("***") && innerTrimmed.endsWith("***") && innerTrimmed.length >= 6) {
+                val boldContent = innerTrimmed.substring(3, innerTrimmed.length - 3).trim(' ', '\t')
+                sb.append("***$boldContent***")
+            } else if (innerTrimmed.startsWith("**") && innerTrimmed.endsWith("**") && innerTrimmed.length >= 4) {
+                val boldContent = innerTrimmed.substring(2, innerTrimmed.length - 2).trim(' ', '\t')
+                sb.append("**$boldContent**")
+            } else {
+                sb.append(content)
+            }
+        }
+    }
+    return sb.toString()
+}
+
+internal val DELIMITER_SPACE_REGEX = Regex("""(?<!\*)(\*{2,3}|_{2}|~~)((?:[^\*_\~]|\*(?!\*)|\_(?!\_)|~(?!~))+?)\1(?!\*|~|_)""")
+
+internal fun normalizeBoldSpaces(text: String): String {
+    if (!text.contains("**") && !text.contains("__") && !text.contains("~~")) return text
+    return DELIMITER_SPACE_REGEX.replace(text) { match ->
+        val delim = match.groups[1]?.value.orEmpty()
+        val inner = match.groups[2]?.value.orEmpty()
+        val trimmed = inner.trim(' ', '\t', '\u3000')
+        if (trimmed.isEmpty()) {
+            match.value
+        } else {
+            val leading = inner.takeWhile { it == ' ' || it == '\t' || it == '\u3000' }
+            val trailing = inner.takeLastWhile { it == ' ' || it == '\t' || it == '\u3000' }
+            "$leading$delim$trimmed$delim$trailing"
+        }
+    }
+}
+
+internal val INLINE_TOKEN_REGEX = Regex(
+    """(?<!\!)\[([^\]]+)\]\(([^)]+)\)|`([^`]+)`|\*\*\*([^\n]+?)\*\*\*|(?<![A-Za-z0-9_])___([^\n]+?)___(?![A-Za-z0-9_])|\*\*([^\n]+?)\*\*|(?<![A-Za-z0-9_])__([^\n]+?)__(?![A-Za-z0-9_])|(?<!\*)\*([^*\n]+?)\*(?!\*)|(?<![A-Za-z0-9_\\\{\}])_([^_\n\{\}]+?)_(?![A-Za-z0-9_\{])|~~([^\n]+?)~~|<(https?://[^<>\s]+)>"""
+)
+
+private val INLINE_MATH_TOKEN_REGEX = Regex("""\uE020M(\d+)\uE021""")
+
+internal fun buildRichTextRenderData(
+    rawText: String,
+    colors: AppColors,
+    baseFontSize: TextUnit,
+    baseFontWeight: FontWeight,
+    inlineMathImages: Map<String, RenderedMathFormula> = emptyMap(),
+    fontScale: Float = 1f
+): RichTextRenderData {
+    data class ExtractedInlineMath(
+        val token: String,
+        val latex: String,
+        val isDisplay: Boolean,
+        val fallback: String
+    )
+
+    val extractedMath = ArrayList<ExtractedInlineMath>()
+    var processed = if (rawText.contains('$') || rawText.contains("\\(") || rawText.contains("\\[")) {
+        val segments = MathSymbolProcessor.splitInlineMathPreservingCodeSpans(rawText)
+        val sb = StringBuilder(rawText.length)
+        for (seg in segments) {
+            when (seg) {
+                is MathSymbolProcessor.InlineMathSegment.Text -> {
+                    val s = seg.value
+                    if (s.contains('\\')) {
+                        if (s.contains('`')) {
+                            for ((content, isCode) in splitCodeSpans(s)) {
+                                sb.append(if (isCode) content else MathSymbolProcessor.processBareLatex(content))
+                            }
+                        } else {
+                            sb.append(MathSymbolProcessor.processBareLatex(s))
+                        }
+                    } else {
+                        sb.append(s)
+                    }
+                }
+                is MathSymbolProcessor.InlineMathSegment.Math -> {
+                    val trimmed = seg.latex.trim()
+                    val token = "\uE020M${extractedMath.size}\uE021"
+                    val normalizedForFallback = if (seg.isDisplay) trimmed.replace("\\\\", "\n") else trimmed
+                    val fallback = MathSymbolProcessor.cleanMathExpression(normalizedForFallback)
+                    extractedMath.add(ExtractedInlineMath(token, trimmed, seg.isDisplay, fallback))
+                    sb.append(token)
+                }
+            }
+        }
+        sb.toString()
+    } else if (rawText.contains('\\')) {
+        if (rawText.contains('`')) {
+            val sb = StringBuilder(rawText.length)
+            for ((content, isCode) in splitCodeSpans(rawText)) {
+                sb.append(if (isCode) content else MathSymbolProcessor.processBareLatex(content))
+            }
+            sb.toString()
+        } else {
+            MathSymbolProcessor.processBareLatex(rawText)
+        }
+    } else {
+        rawText
+    }
+    processed = replaceHtmlBreaks(processed)
+    processed = unwrapBacktickBold(processed)
+    processed = normalizeBoldSpaces(processed)
+
+    val mathFontSizeSp = baseFontSize.value * 1.04f
+    val safeFontScale = fontScale.coerceAtLeast(0.5f)
+    fun expandMathTokensToPlain(s: String): String {
+        if (extractedMath.isEmpty() || !s.contains('\uE020')) return s
+        return INLINE_MATH_TOKEN_REGEX.replace(s) { m ->
+            val idx = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+            extractedMath.getOrNull(idx)?.fallback ?: m.value
+        }
+    }
+
+    // Auto-link bare implementation_plan.md, walkthrough.md, task.md if not already in markdown link and outside code spans
+    if (processed.contains("implementation_plan.md") || processed.contains("walkthrough.md") || processed.contains("task.md")) {
+        val segments = splitCodeSpans(processed)
+        val sb = StringBuilder()
+        for ((content, isCode) in segments) {
+            if (isCode) {
+                sb.append(content)
+            } else {
+                var seg = content
+                if (seg.contains("implementation_plan.md") && !seg.contains("[implementation_plan.md]") && !seg.contains("](implementation_plan.md)")) {
+                    seg = seg.replace("implementation_plan.md", "[implementation_plan.md](implementation_plan.md)")
+                }
+                if (seg.contains("walkthrough.md") && !seg.contains("[walkthrough.md]") && !seg.contains("](walkthrough.md)")) {
+                    seg = seg.replace("walkthrough.md", "[walkthrough.md](walkthrough.md)")
+                }
+                if (seg.contains("task.md") && !seg.contains("[task.md]") && !seg.contains("](task.md)")) {
+                    seg = seg.replace("task.md", "[task.md](task.md)")
+                }
+                sb.append(seg)
+            }
+        }
+        processed = sb.toString()
+    }
+
+    // Auto-link MEDIA: paths into clickable image links
+    if (processed.contains("MEDIA:")) {
+        val mediaPattern = Regex("""(?:^|\s|<br\s*/?>)MEDIA:\s*([^\s\)\<\>\"\'\`]+)""", RegexOption.IGNORE_CASE)
+        processed = mediaPattern.replace(processed) { match ->
+            val rawPath = match.groups[1]?.value.orEmpty()
+            val clean = rawPath.trim('`', '"', '\'', '(', ')', '[', ']', '<', '>')
+            val fn = clean.substringAfterLast('/')
+            val linkTarget = if (clean.startsWith("file://") || clean.startsWith("http://") || clean.startsWith("https://")) clean else "file://$clean"
+            val actionText = if (com.antigravity.mobile.data.service.FileIconResolver.isVideo(clean)) "点击预览并播放视频".loc else "点击放大查看图片".loc
+            "\n[$actionText ($fn)]($linkTarget)"
+        }
+    }
+
+    // Auto-link bare http(s):// URLs outside code spans & existing links
+    if (processed.contains("http://") || processed.contains("https://")) {
+        processed = autoLinkBareWebUrls(processed)
+    }
+
+    // Auto-link bare local previewable file paths (POSIX / ~/ / Windows) outside code spans & existing links
+    if (processed.contains('/') || processed.contains('\\')) {
+        processed = autoLinkBareLocalPaths(processed)
+    }
+
+    val inlineContentMap = mutableMapOf<String, InlineTextContent>()
+    val codeColor = if (colors.isDark) Color(0xFFE5C07B) else Color(0xFFD97706) // Dark Amber / Light Vibrant Amber Gold
+    var iconIndex = 0
+
+    val annotatedString = buildAnnotatedString {
+        var mathInlineIndex = 0
+
+        fun appendPlainRun(
+            plain: String,
+            isBold: Boolean,
+            isItalic: Boolean,
+            isStrike: Boolean
+        ) {
+            if (plain.isEmpty()) return
+            val displayPlain = FileIconResolver.strippingWeChatDisplayPrefix(plain)
+            val start = length
+            append(displayPlain)
+            if (isBold || isItalic || isStrike) {
+                addStyle(
+                    SpanStyle(
+                        fontWeight = if (isBold) FontWeight.Bold else baseFontWeight,
+                        fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                        textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None
+                    ),
+                    start,
+                    length
+                )
+            }
+        }
+
+        fun appendStyledText(
+            plain: String,
+            isBold: Boolean,
+            isItalic: Boolean,
+            isStrike: Boolean
+        ) {
+            if (plain.isEmpty()) return
+            if (extractedMath.isEmpty() || !plain.contains('\uE020')) {
+                appendPlainRun(plain, isBold, isItalic, isStrike)
+                return
+            }
+            var cursor = 0
+            for (match in INLINE_MATH_TOKEN_REGEX.findAll(plain)) {
+                val range = match.range
+                if (range.first > cursor) {
+                    appendPlainRun(plain.substring(cursor, range.first), isBold, isItalic, isStrike)
+                }
+                val idx = match.groupValues[1].toIntOrNull()
+                val item = idx?.let { extractedMath.getOrNull(it) }
+                if (item != null) {
+                    val shouldUseRich = item.isDisplay || MathSymbolProcessor.needsRichMathRendering(item.latex)
+                    val formula = if (shouldUseRich) {
+                        val key = KaTeXRenderEngine.cacheKey(item.latex, item.isDisplay, mathFontSizeSp, colors.isDark)
+                        inlineMathImages[key] ?: KaTeXRenderEngine.cached(item.latex, item.isDisplay, mathFontSizeSp, colors.isDark)
+                    } else {
+                        null
+                    }
+                    if (formula != null) {
+                        val inlineId = "math_${mathInlineIndex++}"
+                        appendInlineContent(id = inlineId, alternateText = item.fallback.ifEmpty { " " })
+                        val tintFilter = if (formula.isMonochrome) ColorFilter.tint(colors.textPrimary) else null
+                        inlineContentMap[inlineId] = InlineTextContent(
+                            placeholder = Placeholder(
+                                width = (formula.widthDp / safeFontScale).sp,
+                                height = (formula.heightDp / safeFontScale).sp,
+                                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                            )
+                        ) {
+                            Image(
+                                bitmap = formula.imageBitmap,
+                                contentDescription = item.fallback,
+                                contentScale = ContentScale.Fit,
+                                colorFilter = tintFilter,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    } else {
+                        appendPlainRun(item.fallback, isBold, isItalic, isStrike)
+                    }
+                } else {
+                    appendPlainRun(match.value, isBold, isItalic, isStrike)
+                }
+                cursor = range.last + 1
+            }
+            if (cursor < plain.length) {
+                appendPlainRun(plain.substring(cursor), isBold, isItalic, isStrike)
+            }
+        }
+
+        fun appendInline(
+            text: String,
+            isBold: Boolean = false,
+            isItalic: Boolean = false,
+            isStrike: Boolean = false,
+            depth: Int = 0
+        ) {
+            if (text.isEmpty()) return
+            if (depth > 5) {
+                appendStyledText(text, isBold, isItalic, isStrike)
+                return
+            }
+
+            var lastIndex = 0
+            val matches = INLINE_TOKEN_REGEX.findAll(text)
+
+            for (match in matches) {
+                val range = match.range
+                if (range.first > lastIndex) {
+                    appendStyledText(
+                        plain = text.substring(lastIndex, range.first),
+                        isBold = isBold,
+                        isItalic = isItalic,
+                        isStrike = isStrike
+                    )
+                }
+
+                val linkText = match.groups[1]?.value
+                val linkUrl = match.groups[2]?.value
+                val inlineCode = match.groups[3]?.value
+                val boldItalic1 = match.groups[4]?.value
+                val boldItalic2 = match.groups[5]?.value
+                val boldText1 = match.groups[6]?.value
+                val boldText2 = match.groups[7]?.value
+                val italicText1 = match.groups[8]?.value
+                val italicText2 = match.groups[9]?.value
+                val strikeText = match.groups[10]?.value
+                val angleUrl = match.groups[11]?.value
+
+                when {
+                    angleUrl != null -> {
+                        val start = length
+                        append(angleUrl)
+                        addStyle(
+                            style = SpanStyle(
+                                color = colors.accentBlue,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = (baseFontSize.value * 0.88f).sp,
+                                fontWeight = if (isBold || baseFontWeight == FontWeight.Bold) FontWeight.Bold else FontWeight.Medium,
+                                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None
+                            ),
+                            start = start,
+                            end = length
+                        )
+                        addStringAnnotation(
+                            tag = "URL",
+                            annotation = angleUrl,
+                            start = start,
+                            end = length
+                        )
+                        addStringAnnotation(
+                            tag = "URL_TITLE",
+                            annotation = angleUrl,
+                            start = start,
+                            end = length
+                        )
+                    }
+
+                    linkText != null && linkUrl != null -> {
+                        val isInnerBold = (linkText.startsWith("**") && linkText.endsWith("**") && linkText.length >= 4) ||
+                                (linkText.startsWith("__") && linkText.endsWith("__") && linkText.length >= 4)
+                        val rawCleanTitle = expandMathTokensToPlain(linkText).trim('`', '\'', '"', '*', '_', ' ').ifEmpty {
+                            linkUrl.substringAfterLast('/').ifEmpty { expandMathTokensToPlain(linkText) }
+                        }
+                        val cleanTitle = FileIconResolver.strippingWeChatDisplayPrefix(rawCleanTitle)
+                        val effectiveBold = isBold || isInnerBold
+                        val isExternalWeb = isExternalWebUrl(linkUrl)
+                        val isPlan = !isExternalWeb && (linkUrl.contains("implementation_plan") || linkUrl.contains("walkthrough"))
+                        val isScript = !isExternalWeb && (FileIconResolver.isScriptFile(linkUrl) || FileIconResolver.isScriptFile(cleanTitle))
+
+                        // 1. Resolve SVG Icon (1:1 with iOS resolveIcon); skip local file icons on external web URLs
+                        val iconName = if (isExternalWeb) null else (FileIconResolver.resolveIcon(cleanTitle) ?: FileIconResolver.resolveIcon(linkUrl))
+                        if (iconName != null) {
+                            val inlineId = "icon_${iconName}_${iconIndex++}"
+                            val iconSp = (baseFontSize.value * 0.9f).sp
+                            appendInlineContent(id = inlineId, alternateText = " ")
+                            append("\u2009") // Thin space (Unicode U+2009) identical to iOS
+                            inlineContentMap[inlineId] = InlineTextContent(
+                                placeholder = Placeholder(
+                                    width = iconSp,
+                                    height = iconSp,
+                                    placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                                )
+                            ) {
+                                FileIconSvgView(
+                                    iconName = iconName,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+
+                        // 2. Append link text with scaled down font, monospaced, Apple Blue, no underline
+                        val start = length
+                        append(cleanTitle)
+                        addStyle(
+                            style = SpanStyle(
+                                color = colors.accentBlue,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = (baseFontSize.value * 0.88f).sp,
+                                fontWeight = if (effectiveBold || baseFontWeight == FontWeight.Bold) FontWeight.Bold else FontWeight.Medium,
+                                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None,
+                                background = if (isPlan) colors.accentBlue.copy(alpha = 0.12f) else Color.Transparent
+                            ),
+                            start = start,
+                            end = length
+                        )
+
+                        // 3. Script files do NOT need to be accessible, so do not add URL annotation
+                        if (!isScript) {
+                            addStringAnnotation(
+                                tag = "URL",
+                                annotation = linkUrl,
+                                start = start,
+                                end = length
+                            )
+                            addStringAnnotation(
+                                tag = "URL_TITLE",
+                                annotation = cleanTitle,
+                                start = start,
+                                end = length
+                            )
+                        }
+                    }
+
+                    inlineCode != null -> {
+                        val displayCode = FileIconResolver.strippingWeChatDisplayPrefix(inlineCode)
+                        // Check if bare inline code is a file reference that has a known icon
+                        val isFileCode = (displayCode.contains('.') || displayCode.contains('/')) &&
+                                FileIconResolver.resolveIcon(displayCode) != null
+                        val codeIcon = if (isFileCode) FileIconResolver.resolveIcon(displayCode) else null
+
+                        if (codeIcon != null) {
+                            val inlineId = "icon_${codeIcon}_${iconIndex++}"
+                            val iconSp = (baseFontSize.value * 0.9f).sp
+                            appendInlineContent(id = inlineId, alternateText = " ")
+                            append("\u2009")
+                            inlineContentMap[inlineId] = InlineTextContent(
+                                placeholder = Placeholder(
+                                    width = iconSp,
+                                    height = iconSp,
+                                    placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                                )
+                            ) {
+                                FileIconSvgView(
+                                    iconName = codeIcon,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            val start = length
+                            append(displayCode)
+                            addStyle(
+                                style = SpanStyle(
+                                    color = colors.accentBlue,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = (baseFontSize.value * 0.88f).sp,
+                                    fontWeight = if (isBold || baseFontWeight == FontWeight.Bold) FontWeight.Bold else FontWeight.Medium,
+                                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                                    textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None
+                                ),
+                                start = start,
+                                end = length
+                            )
+                        } else {
+                            // Standard inline code symbol (e.g. rawTrajectorySignature, readBodyToPool) in Amber
+                            val start = length
+                            append(displayCode)
+                            addStyle(
+                                style = SpanStyle(
+                                    color = codeColor,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (isBold || baseFontWeight == FontWeight.Bold) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = (baseFontSize.value * 0.9f).sp,
+                                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                                    textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None,
+                                    background = colors.surfaceVariant.copy(alpha = 0.45f)
+                                ),
+                                start = start,
+                                end = length
+                            )
+                        }
+                    }
+
+                    (boldItalic1 != null || boldItalic2 != null) -> {
+                        val content = boldItalic1 ?: boldItalic2 ?: ""
+                        appendInline(
+                            text = content,
+                            isBold = true,
+                            isItalic = true,
+                            isStrike = isStrike,
+                            depth = depth + 1
+                        )
+                    }
+
+                    (boldText1 != null || boldText2 != null) -> {
+                        val content = boldText1 ?: boldText2 ?: ""
+                        appendInline(
+                            text = content,
+                            isBold = true,
+                            isItalic = isItalic,
+                            isStrike = isStrike,
+                            depth = depth + 1
+                        )
+                    }
+
+                    (italicText1 != null || italicText2 != null) -> {
+                        val content = italicText1 ?: italicText2 ?: ""
+                        appendInline(
+                            text = content,
+                            isBold = isBold,
+                            isItalic = true,
+                            isStrike = isStrike,
+                            depth = depth + 1
+                        )
+                    }
+
+                    strikeText != null -> {
+                        appendInline(
+                            text = strikeText,
+                            isBold = isBold,
+                            isItalic = isItalic,
+                            isStrike = true,
+                            depth = depth + 1
+                        )
+                    }
+
+                    else -> {
+                        appendStyledText(
+                            plain = match.value,
+                            isBold = isBold,
+                            isItalic = isItalic,
+                            isStrike = isStrike
+                        )
+                    }
+                }
+
+                lastIndex = range.last + 1
+            }
+
+            if (lastIndex < text.length) {
+                appendStyledText(
+                    plain = text.substring(lastIndex),
+                    isBold = isBold,
+                    isItalic = isItalic,
+                    isStrike = isStrike
+                )
+            }
+        }
+
+        appendInline(processed)
+    }
+
+    return RichTextRenderData(annotatedString, inlineContentMap)
+}
+
+private val BARE_LOCAL_PATH_ROOTS = listOf(
+    "/Users/", "/home/", "/tmp/", "/var/", "/private/tmp/", "/private/var/",
+    "/Volumes/", "/opt/", "/mnt/", "/root/", "/vol1/", "~/"
+)
+
+private val BARE_LOCAL_PATH_SAFE_EXTENSIONS = setOf(
+    "md", "markdown",
+    "pdf", "pptx", "ppt", "key", "docx", "doc", "xlsx", "xls",
+    "numbers", "pages", "ipynb", "html", "htm", "txt", "csv", "json", "log",
+    "rmd", "rmarkdown",
+    "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "svg", "ico", "tiff", "tif",
+    "mp4", "mov", "m4v", "webm", "avi", "mkv", "3gp", "flv",
+    "m4a", "mp3", "wav", "aac", "caf", "flac", "ogg", "oga", "opus", "amr", "wma",
+    "zip"
+)
+
+private val BARE_LOCAL_PATH_STOP_CHARS = setOf(
+    '<', '>', '"', '\'', '`', ']', '}',
+    '\uE010', '\uE011', '\uE014', '\uE015', '\uE020', '\uE021',
+    '（', '）', '【', '】', '「', '」', '『', '』', '《', '》',
+    '，', '。', '；', '：', '、', '！', '？', '“', '”', '‘', '’'
+)
+
+private val BARE_LOCAL_PATH_TRAILING_PUNCT = setOf(
+    '.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '*', '~'
+)
+
+private val BARE_LOCAL_PATH_ALLOWED_BEFORE = setOf(
+    '(', '[', '{', '（', '【', '「', '『', '《',
+    ':', '：', ',', '，', '、', ';', '；',
+    '—', '–', '=', '>', '"', '\'', '“', '‘', '*', '~'
+)
+
+private val BARE_LOCAL_PATH_LINE_SUFFIX_REGEX = Regex(
+    """(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+)?)$""",
+    RegexOption.IGNORE_CASE
+)
+
+private fun percentEncodeLocalPath(path: String): String {
+    val bytes = path.toByteArray(Charsets.UTF_8)
+    val sb = StringBuilder(bytes.size + 16)
+    val hex = "0123456789ABCDEF"
+    for (b in bytes) {
+        val code = b.toInt() and 0xFF
+        val ch = code.toChar()
+        val keep = (ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') ||
+            ch == '/' || ch == ':' || ch == '~' || ch == '-' || ch == '_' ||
+            ch == '.' || ch == '@' || ch == '+'
+        if (keep) {
+            sb.append(ch)
+        } else {
+            sb.append('%')
+            sb.append(hex[(code ushr 4) and 0x0F])
+            sb.append(hex[code and 0x0F])
+        }
+    }
+    return sb.toString()
+}
+
+private fun scanMarkdownLinkEnd(text: String, start: Int): Int? {
+    if (start >= text.length || text[start] != '[') return null
+    var i = start + 1
+    var bracketDepth = 1
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch == '\\' && i + 1 < text.length) {
+            i += 2
+            continue
+        }
+        if (ch == '[') {
+            bracketDepth++
+        } else if (ch == ']') {
+            bracketDepth--
+            if (bracketDepth == 0) break
+        }
+        i++
+    }
+    if (bracketDepth != 0 || i + 1 >= text.length || text[i + 1] != '(') return null
+    var j = i + 2
+    var parenDepth = 1
+    while (j < text.length) {
+        val ch = text[j]
+        if (ch == '\\' && j + 1 < text.length) {
+            j += 2
+            continue
+        }
+        if (ch == '\n' || ch == '\r') return null
+        if (ch == '(') {
+            parenDepth++
+        } else if (ch == ')') {
+            parenDepth--
+            if (parenDepth == 0) return j + 1
+        }
+        j++
+    }
+    return null
+}
+
+private fun scanAngleUrlEnd(text: String, start: Int): Int? {
+    if (start >= text.length || text[start] != '<') return null
+    val hasScheme = text.startsWith("https://", start + 1) ||
+        text.startsWith("http://", start + 1) ||
+        text.startsWith("file://", start + 1) ||
+        text.startsWith("sidecar://", start + 1)
+    if (!hasScheme) return null
+    var i = start + 1
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch.isWhitespace() || ch == '<') return null
+        if (ch == '>') return i + 1
+        i++
+    }
+    return null
+}
+
+internal fun isExternalWebUrl(url: String): Boolean {
+    val lower = url.trim().lowercase()
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+    if (lower.contains("/api/v1/files/raw") || lower.contains("/static/artifacts/")) return false
+    return true
+}
+
+private val BARE_WEB_URL_STOP_CHARS = setOf(
+    '<', '>', '"', '\'', '`',
+    '\uE010', '\uE011', '\uE014', '\uE015', '\uE020', '\uE021',
+    '（', '）', '【', '】', '「', '」', '『', '』', '《', '》',
+    '，', '。', '；', '：', '、', '！', '？', '“', '”', '‘', '’'
+)
+
+private val BARE_WEB_URL_TRAILING_PUNCT = setOf(
+    '.', ',', ';', ':', '!', '?', '\'', '"', '*', '~',
+    '。', '，', '；', '：', '、', '！', '？', '”', '’',
+    '）', '】', '」', '』', '》'
+)
+
+private fun scanBareWebUrlEnd(text: String, start: Int): Int? {
+    if (start > 0) {
+        val prev = text[start - 1]
+        if (prev.code < 128 && (prev.isLetterOrDigit() || prev == '_')) return null
+    }
+    val schemeLen = when {
+        text.startsWith("https://", start) -> 8
+        text.startsWith("http://", start) -> 7
+        else -> return null
+    }
+    var i = start + schemeLen
+    var parenDepth = 0
+    var bracketDepth = 0
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch.isWhitespace() || ch in BARE_WEB_URL_STOP_CHARS) break
+        when (ch) {
+            '(' -> parenDepth++
+            ')' -> {
+                if (parenDepth == 0) break
+                parenDepth--
+            }
+            '[' -> bracketDepth++
+            ']' -> {
+                if (bracketDepth == 0) break
+                bracketDepth--
+            }
+        }
+        i++
+    }
+    return if (i > start + schemeLen) i else null
+}
+
+internal fun trimBareWebUrl(raw: String): Pair<String, String> {
+    var end = raw.length
+    while (end > 0) {
+        val ch = raw[end - 1]
+        if (ch in BARE_WEB_URL_TRAILING_PUNCT || ch in BARE_WEB_URL_STOP_CHARS) {
+            end--
+            continue
+        }
+        if (ch == ')') {
+            val openCount = raw.substring(0, end).count { it == '(' }
+            val closeCount = raw.substring(0, end).count { it == ')' }
+            if (closeCount > openCount) {
+                end--
+                continue
+            }
+        }
+        if (ch == ']') {
+            val openCount = raw.substring(0, end).count { it == '[' }
+            val closeCount = raw.substring(0, end).count { it == ']' }
+            if (closeCount > openCount) {
+                end--
+                continue
+            }
+        }
+        if (ch == '}') {
+            val openCount = raw.substring(0, end).count { it == '{' }
+            val closeCount = raw.substring(0, end).count { it == '}' }
+            if (closeCount > openCount) {
+                end--
+                continue
+            }
+        }
+        break
+    }
+    return raw.substring(0, end) to raw.substring(end)
+}
+
+private fun hasValidWebUrlHost(url: String): Boolean {
+    val schemeLen = when {
+        url.startsWith("https://") -> 8
+        url.startsWith("http://") -> 7
+        else -> return false
+    }
+    if (url.length <= schemeLen) return false
+    val rest = url.substring(schemeLen)
+    val hostEnd = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
+    val authority = rest.substring(0, hostEnd)
+    val hostPort = authority.substringAfterLast('@')
+    if (hostPort.isEmpty()) return false
+    val host = if (hostPort.startsWith("[")) {
+        hostPort.substringAfter('[').substringBefore(']')
+    } else {
+        hostPort.substringBefore(':')
+    }
+    return host.isNotEmpty() && !host.startsWith(".") && !host.endsWith(".")
+}
+
+internal fun findBareWebUrlRanges(text: String): List<Pair<IntRange, String>> {
+    if (!text.contains("http://") && !text.contains("https://")) return emptyList()
+    val results = mutableListOf<Pair<IntRange, String>>()
+    var i = 0
+    while (i < text.length) {
+        val bareEnd = scanBareWebUrlEnd(text, i)
+        if (bareEnd != null) {
+            val rawSpan = text.substring(i, bareEnd)
+            val (urlPart, _) = trimBareWebUrl(rawSpan)
+            if (hasValidWebUrlHost(urlPart)) {
+                results.add((i until (i + urlPart.length)) to urlPart)
+            }
+            i = bareEnd
+            continue
+        }
+        i++
+    }
+    return results
+}
+
+internal fun autoLinkBareWebUrls(text: String): String {
+    if (!text.contains("http://") && !text.contains("https://")) return text
+
+    fun processNonCodeSegment(segment: String): String {
+        if (!segment.contains("http://") && !segment.contains("https://")) return segment
+        val out = StringBuilder(segment.length + 16)
+        var i = 0
+        while (i < segment.length) {
+            if (segment[i] == '\\' && i + 1 < segment.length) {
+                out.append(segment[i]).append(segment[i + 1])
+                i += 2
+                continue
+            }
+            if (segment[i] == '[') {
+                val linkEnd = scanMarkdownLinkEnd(segment, i)
+                if (linkEnd != null) {
+                    out.append(segment, i, linkEnd)
+                    i = linkEnd
+                    continue
+                }
+            }
+            if (segment[i] == '<') {
+                val autoEnd = scanAngleUrlEnd(segment, i)
+                if (autoEnd != null) {
+                    out.append(segment, i, autoEnd)
+                    i = autoEnd
+                    continue
+                }
+            }
+            val bareEnd = scanBareWebUrlEnd(segment, i)
+            if (bareEnd != null) {
+                val rawSpan = segment.substring(i, bareEnd)
+                val (urlPart, trailing) = trimBareWebUrl(rawSpan)
+                if (hasValidWebUrlHost(urlPart)) {
+                    out.append('<').append(urlPart).append('>').append(trailing)
+                } else {
+                    out.append(rawSpan)
+                }
+                i = bareEnd
+                continue
+            }
+            out.append(segment[i])
+            i++
+        }
+        return out.toString()
+    }
+
+    if (!text.contains('`')) return processNonCodeSegment(text)
+    val sb = StringBuilder(text.length + 16)
+    for ((seg, isCode) in splitCodeSpans(text)) {
+        sb.append(if (isCode) seg else processNonCodeSegment(seg))
+    }
+    return sb.toString()
+}
+
+private fun scanBareUrlEnd(text: String, start: Int): Int? {
+    if (start > 0) {
+        val prev = text[start - 1]
+        if (prev.isLetterOrDigit() || prev == '_') return null
+    }
+    val schemeLen = when {
+        text.startsWith("sidecar://", start) -> 10
+        text.startsWith("https://", start) -> 8
+        text.startsWith("http://", start) || text.startsWith("file://", start) -> 7
+        else -> return null
+    }
+    var i = start + schemeLen
+    var parenDepth = 0
+    var bracketDepth = 0
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch.isWhitespace() || ch == '<' || ch == '>') break
+        when (ch) {
+            '(' -> parenDepth++
+            ')' -> {
+                if (parenDepth == 0) break
+                parenDepth--
+            }
+            '[' -> bracketDepth++
+            ']' -> {
+                if (bracketDepth == 0) break
+                bracketDepth--
+            }
+        }
+        i++
+    }
+    return if (i > start + schemeLen) i else null
+}
+
+/**
+ * Automatically converts bare absolute local previewable file paths (POSIX roots, `~/`, or
+ * Windows drive paths) in prose into clickable Markdown `file://` links while strictly skipping
+ * inline code spans, existing links/images, URLs, source/script files, and API routes.
+ */
+internal fun autoLinkBareLocalPaths(text: String): String {
+    if (!text.contains('/') && !text.contains('\\')) return text
+
+    fun matchedRootLength(segment: String, start: Int): Int? {
+        if (start > 0) {
+            val prev = segment[start - 1]
+            if (!prev.isWhitespace() && prev !in BARE_LOCAL_PATH_ALLOWED_BEFORE) {
+                return null
+            }
+        }
+        val ch = segment[start]
+        if (ch == '/' || ch == '~') {
+            for (root in BARE_LOCAL_PATH_ROOTS) {
+                if (start + root.length < segment.length && segment.startsWith(root, start)) {
+                    return root.length
+                }
+            }
+            return null
+        }
+        if (((ch in 'A'..'Z') || (ch in 'a'..'z')) &&
+            start + 3 < segment.length &&
+            segment[start + 1] == ':' &&
+            (segment[start + 2] == '\\' || segment[start + 2] == '/')
+        ) {
+            return 3
+        }
+        return null
+    }
+
+    fun buildFileUri(basePath: String): String {
+        return when {
+            basePath.startsWith("~/") -> "file://~/" + percentEncodeLocalPath(basePath.substring(2))
+            basePath.startsWith("/") -> "file://" + percentEncodeLocalPath(basePath)
+            else -> "file:///" + percentEncodeLocalPath(basePath.replace('\\', '/'))
+        }
+    }
+
+    fun processNonCodeSegment(segment: String): String {
+        if (!segment.contains('/') && !segment.contains('\\')) return segment
+        val out = StringBuilder(segment.length + 32)
+        var i = 0
+        while (i < segment.length) {
+            if (segment[i] == '\\' && i + 1 < segment.length) {
+                out.append(segment[i])
+                out.append(segment[i + 1])
+                i += 2
+                continue
+            }
+            if (segment[i] == '!' && i + 1 < segment.length && segment[i + 1] == '[') {
+                val imgEnd = scanMarkdownLinkEnd(segment, i + 1)
+                if (imgEnd != null) {
+                    out.append(segment, i, imgEnd)
+                    i = imgEnd
+                    continue
+                }
+            }
+            if (segment[i] == '[') {
+                val linkEnd = scanMarkdownLinkEnd(segment, i)
+                if (linkEnd != null) {
+                    out.append(segment, i, linkEnd)
+                    i = linkEnd
+                    continue
+                }
+            }
+            if (segment[i] == '<') {
+                val autoEnd = scanAngleUrlEnd(segment, i)
+                if (autoEnd != null) {
+                    out.append(segment, i, autoEnd)
+                    i = autoEnd
+                    continue
+                }
+            }
+            val bareEnd = scanBareUrlEnd(segment, i)
+            if (bareEnd != null) {
+                out.append(segment, i, bareEnd)
+                i = bareEnd
+                continue
+            }
+            val rootLen = matchedRootLength(segment, i)
+            if (rootLen != null) {
+                var j = i + rootLen
+                var parenDepth = 0
+                while (j < segment.length) {
+                    val c = segment[j]
+                    if (c.isWhitespace() || c in BARE_LOCAL_PATH_STOP_CHARS) break
+                    if (c == '(') {
+                        parenDepth++
+                    } else if (c == ')') {
+                        if (parenDepth == 0) break
+                        parenDepth--
+                    }
+                    j++
+                }
+                var end = j
+                while (end > i + rootLen && segment[end - 1] in BARE_LOCAL_PATH_TRAILING_PUNCT) {
+                    end--
+                }
+                if (end > i + rootLen) {
+                    val candidate = segment.substring(i, end)
+                    val basePath = BARE_LOCAL_PATH_LINE_SUFFIX_REGEX.replace(candidate, "")
+                    if (basePath.length > rootLen) {
+                        val lastSep = maxOf(basePath.lastIndexOf('/'), basePath.lastIndexOf('\\'))
+                        val fileName = if (lastSep >= 0) basePath.substring(lastSep + 1) else basePath
+                        val dotIdx = fileName.lastIndexOf('.')
+                        if (dotIdx > 0 && dotIdx < fileName.length - 1) {
+                            val ext = fileName.substring(dotIdx + 1).lowercase()
+                            if (ext in BARE_LOCAL_PATH_SAFE_EXTENSIONS) {
+                                val uri = buildFileUri(basePath)
+                                out.append('[').append(candidate).append("](").append(uri).append(')')
+                                i = end
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            out.append(segment[i])
+            i++
+        }
+        return out.toString()
+    }
+
+    if (!text.contains('`')) return processNonCodeSegment(text)
+    val sb = StringBuilder(text.length + 32)
+    for ((content, isCode) in splitCodeSpans(text)) {
+        sb.append(if (isCode) content else processNonCodeSegment(content))
+    }
+    return sb.toString()
+}
+
+private val COMPACT_PREVIEW_HR_REGEX = Regex("""^([-*_]\s*){3,}$""")
+private val COMPACT_PREVIEW_TABLE_SEP_REGEX = Regex("""^\|?[\s:]*-{3,}[\s:]*(?:\|[\s:]*-{3,}[\s:]*)+\|?$""")
+private val COMPACT_PREVIEW_QUOTE_REGEX = Regex("""^(?:>\s*)+""")
+private val COMPACT_PREVIEW_HEADING_REGEX = Regex("""^#{1,6}\s+""")
+private val COMPACT_PREVIEW_BULLET_REGEX = Regex("""^[-*+]\s+""")
+private val COMPACT_PREVIEW_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\([^)]*\)""")
+private val COMPACT_PREVIEW_HTML_BR_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+private val COMPACT_PREVIEW_INLINE_FENCE_REGEX = Regex("""(?:^|\s)(?:```|~~~)[A-Za-z0-9_-]*(?=\s|$)""")
+private val COMPACT_PREVIEW_BROKEN_IMG_REGEX = Regex("""!\[[^\]]*(?:\]\([^)]*)?$""")
+private val COMPACT_PREVIEW_BROKEN_LINK_REGEX = Regex("""\[([^\[\]]+)\]\([^\)]*$""")
+private val COMPACT_PREVIEW_WHITESPACE_REGEX = Regex("""\s+""")
+
+/**
+ * Normalizes multi-line or truncated Markdown into a compact single-paragraph inline Markdown string
+ * safe for 1-2 line card previews (strips block markers and repairs unclosed trailing delimiters).
+ */
+internal fun normalizeCompactPreviewMarkdown(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+
+    val unified = trimmed.replace("\r\n", "\n").replace("\r", "\n")
+    val cleanedLines = ArrayList<String>()
+    for (line in unified.split('\n')) {
+        var t = line.trim()
+        if (t.isEmpty() || t.startsWith("```") || t.startsWith("~~~")) continue
+        if (COMPACT_PREVIEW_HR_REGEX.matches(t) || COMPACT_PREVIEW_TABLE_SEP_REGEX.matches(t)) continue
+        t = COMPACT_PREVIEW_QUOTE_REGEX.replace(t, "").trimStart()
+        t = COMPACT_PREVIEW_HEADING_REGEX.replace(t, "")
+        t = COMPACT_PREVIEW_BULLET_REGEX.replace(t, "• ")
+        if (t.startsWith("|") && t.endsWith("|") && t.count { it == '|' } >= 2) {
+            t = t.trim('|').split('|').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" · ")
+        }
+        t = COMPACT_PREVIEW_IMAGE_REGEX.replace(t) { it.groups[1]?.value?.trim().orEmpty() }
+        t = COMPACT_PREVIEW_HTML_BR_REGEX.replace(t, " ")
+        t = COMPACT_PREVIEW_INLINE_FENCE_REGEX.replace(t, " ")
+        t = t.trim()
+        if (t.isNotEmpty()) cleanedLines.add(t)
+    }
+    if (cleanedLines.isEmpty()) return ""
+    val flat = COMPACT_PREVIEW_WHITESPACE_REGEX.replace(cleanedLines.joinToString(" "), " ").trim()
+    return repairTruncatedInlineMarkdown(flat)
+}
+
+private fun repairTruncatedInlineMarkdown(text: String): String {
+    var suffix = ""
+    var body = text
+    when {
+        body.endsWith("…") -> {
+            suffix = "…"
+            body = body.dropLast(1)
+        }
+        body.endsWith("...") -> {
+            suffix = "..."
+            body = body.dropLast(3)
+        }
+    }
+
+    body = COMPACT_PREVIEW_BROKEN_IMG_REGEX.replace(body, "")
+    body = COMPACT_PREVIEW_BROKEN_LINK_REGEX.replace(body, "$1")
+
+    var inCode = false
+    var lastBacktick = -1
+    var i = 0
+    while (i < body.length) {
+        if (body[i] == '\\' && i + 1 < body.length) {
+            i += 2
+            continue
+        }
+        if (body[i] == '`') {
+            inCode = !inCode
+            if (inCode) lastBacktick = i
+        }
+        i++
+    }
+    if (inCode && lastBacktick >= 0) {
+        val after = body.substring(lastBacktick + 1).trim()
+        body = if (after.isEmpty()) {
+            body.substring(0, lastBacktick).trimEnd()
+        } else {
+            body.trimEnd() + "`"
+        }
+    }
+
+    data class DelimEntry(var delim: String, val pos: Int)
+    val stack = ArrayDeque<DelimEntry>()
+    inCode = false
+    i = 0
+    while (i < body.length) {
+        if (body[i] == '\\' && i + 1 < body.length) {
+            i += 2
+            continue
+        }
+        if (body[i] == '`') {
+            inCode = !inCode
+            i++
+            continue
+        }
+        if (inCode) {
+            i++
+            continue
+        }
+        when {
+            body.startsWith("***", i) -> {
+                if (stack.lastOrNull()?.delim == "***") stack.removeLast() else stack.addLast(DelimEntry("***", i))
+                i += 3
+            }
+            body.startsWith("**", i) -> {
+                when (stack.lastOrNull()?.delim) {
+                    "**" -> stack.removeLast()
+                    "***" -> stack.last().delim = "*"
+                    else -> stack.addLast(DelimEntry("**", i))
+                }
+                i += 2
+            }
+            body.startsWith("~~", i) -> {
+                if (stack.lastOrNull()?.delim == "~~") stack.removeLast() else stack.addLast(DelimEntry("~~", i))
+                i += 2
+            }
+            body[i] == '*' -> {
+                val prevSpace = i == 0 || body[i - 1].isWhitespace()
+                val nextSpace = i + 1 >= body.length || body[i + 1].isWhitespace()
+                if (!(prevSpace && nextSpace)) {
+                    when (stack.lastOrNull()?.delim) {
+                        "*" -> stack.removeLast()
+                        "***" -> stack.last().delim = "**"
+                        else -> stack.addLast(DelimEntry("*", i))
+                    }
+                }
+                i++
+            }
+            else -> i++
+        }
+    }
+
+    while (stack.isNotEmpty()) {
+        val top = stack.removeLast()
+        val afterIdx = top.pos + top.delim.length
+        body = if (afterIdx <= body.length && body.substring(afterIdx).trim().isEmpty()) {
+            body.substring(0, top.pos).trimEnd()
+        } else {
+            body.trimEnd() + top.delim
+        }
+    }
+
+    body = body.trim()
+    return if (body.isEmpty()) "" else body + suffix
+}
+
+/**
+ * Renders compact inline Markdown (bold, italic, strikethrough, inline code, non-interactive link label)
+ * into a lightweight AnnotatedString suitable for 1-2 line clickable cards (e.g. /btw side-question previews).
+ */
+internal fun buildCompactMarkdownPreview(
+    rawText: String,
+    colors: AppColors,
+    baseFontSize: TextUnit = 12.sp
+): AnnotatedString {
+    val normalized = normalizeCompactPreviewMarkdown(rawText)
+    if (normalized.isEmpty()) return AnnotatedString("")
+
+    var processed = MathSymbolProcessor.process(normalized)
+    processed = replaceHtmlBreaks(processed)
+    processed = unwrapBacktickBold(processed)
+    processed = normalizeBoldSpaces(processed)
+
+    val codeColor = if (colors.isDark) Color(0xFFE5C07B) else Color(0xFFD97706) // Dark Amber / Light Vibrant Amber Gold
+
+    return buildAnnotatedString {
+        fun appendPlain(plain: String, isBold: Boolean, isItalic: Boolean, isStrike: Boolean) {
+            if (plain.isEmpty()) return
+            val displayPlain = FileIconResolver.strippingWeChatDisplayPrefix(plain)
+            val start = length
+            append(displayPlain)
+            if (isBold || isItalic || isStrike) {
+                addStyle(
+                    SpanStyle(
+                        fontWeight = if (isBold) FontWeight.Bold else FontWeight.Normal,
+                        fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                        textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None
+                    ),
+                    start,
+                    length
+                )
+            }
+        }
+
+        fun appendInline(
+            text: String,
+            isBold: Boolean = false,
+            isItalic: Boolean = false,
+            isStrike: Boolean = false,
+            depth: Int = 0
+        ) {
+            if (text.isEmpty()) return
+            if (depth > 5) {
+                appendPlain(text, isBold, isItalic, isStrike)
+                return
+            }
+
+            var lastIndex = 0
+            for (match in INLINE_TOKEN_REGEX.findAll(text)) {
+                val range = match.range
+                if (range.first > lastIndex) {
+                    appendPlain(text.substring(lastIndex, range.first), isBold, isItalic, isStrike)
+                }
+
+                val linkText = match.groups[1]?.value
+                val linkUrl = match.groups[2]?.value
+                val inlineCode = match.groups[3]?.value
+                val boldItalic1 = match.groups[4]?.value
+                val boldItalic2 = match.groups[5]?.value
+                val boldText1 = match.groups[6]?.value
+                val boldText2 = match.groups[7]?.value
+                val italicText1 = match.groups[8]?.value
+                val italicText2 = match.groups[9]?.value
+                val strikeText = match.groups[10]?.value
+                val angleUrl = match.groups[11]?.value
+
+                when {
+                    angleUrl != null -> {
+                        val start = length
+                        append(angleUrl)
+                        addStyle(
+                            SpanStyle(
+                                color = colors.accentBlue,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = (baseFontSize.value * 0.9f).sp,
+                                fontWeight = if (isBold) FontWeight.Bold else FontWeight.Medium,
+                                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None
+                            ),
+                            start,
+                            length
+                        )
+                    }
+                    linkText != null && linkUrl != null -> {
+                        val isInnerBold = (linkText.startsWith("**") && linkText.endsWith("**") && linkText.length >= 4) ||
+                            (linkText.startsWith("__") && linkText.endsWith("__") && linkText.length >= 4)
+                        val cleanTitle = FileIconResolver.strippingWeChatDisplayPrefix(
+                            linkText.trim('`', '\'', '"', '*', '_', ' ').ifEmpty {
+                                linkUrl.substringAfterLast('/').ifEmpty { linkText }
+                            }
+                        )
+                        val start = length
+                        append(cleanTitle)
+                        addStyle(
+                            SpanStyle(
+                                color = colors.accentBlue,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = (baseFontSize.value * 0.9f).sp,
+                                fontWeight = if (isBold || isInnerBold) FontWeight.Bold else FontWeight.Medium,
+                                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None
+                            ),
+                            start,
+                            length
+                        )
+                    }
+                    inlineCode != null -> {
+                        val displayCode = FileIconResolver.strippingWeChatDisplayPrefix(inlineCode)
+                        val start = length
+                        append(displayCode)
+                        addStyle(
+                            SpanStyle(
+                                color = codeColor,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = (baseFontSize.value * 0.9f).sp,
+                                fontWeight = if (isBold) FontWeight.Bold else FontWeight.Medium,
+                                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (isStrike) TextDecoration.LineThrough else TextDecoration.None
+                            ),
+                            start,
+                            length
+                        )
+                    }
+                    boldItalic1 != null || boldItalic2 != null -> {
+                        appendInline(boldItalic1 ?: boldItalic2.orEmpty(), true, true, isStrike, depth + 1)
+                    }
+                    boldText1 != null || boldText2 != null -> {
+                        appendInline(boldText1 ?: boldText2.orEmpty(), true, isItalic, isStrike, depth + 1)
+                    }
+                    italicText1 != null || italicText2 != null -> {
+                        appendInline(italicText1 ?: italicText2.orEmpty(), isBold, true, isStrike, depth + 1)
+                    }
+                    strikeText != null -> {
+                        appendInline(strikeText, isBold, isItalic, true, depth + 1)
+                    }
+                    else -> {
+                        appendPlain(match.value, isBold, isItalic, isStrike)
+                    }
+                }
+                lastIndex = range.last + 1
+            }
+            if (lastIndex < text.length) {
+                appendPlain(text.substring(lastIndex), isBold, isItalic, isStrike)
+            }
+        }
+
+        appendInline(processed)
+    }
+}
+
+/**
+ * Preprocesses bare LaTeX arrow commands into native Unicode arrows.
+ */
+internal fun preprocessArrows(text: String): String {
+    if (!text.contains('\\')) return text
+    return text
+        .replace(Regex("""\\(?:to|rightarrow)\b"""), "→")
+        .replace(Regex("""\\(?:gets|leftarrow)\b"""), "←")
+        .replace(Regex("""\\(?:implies|Rightarrow)\b"""), "⇒")
+        .replace(Regex("""\\(?:iff|Leftrightarrow)\b"""), "⇔")
+}
+
+private val HTML_BREAK_REGEX = Regex("""[ \t]*<(?:\/br|br\b[^>]*\/?)>[ \t]*\n?""", RegexOption.IGNORE_CASE)
+private val HTML_BOLD_REGEX = Regex("""<(b|strong)\b[^>]*>([\s\S]*?)<\/\1>""", RegexOption.IGNORE_CASE)
+private val HTML_ITALIC_REGEX = Regex("""<(i|em)\b[^>]*>([\s\S]*?)<\/\1>""", RegexOption.IGNORE_CASE)
+private val HTML_STRIKE_REGEX = Regex("""<(s|del|strike)\b[^>]*>([\s\S]*?)<\/\1>""", RegexOption.IGNORE_CASE)
+private val HTML_CODE_REGEX = Regex("""<(code|kbd)\b[^>]*>([\s\S]*?)<\/\1>""", RegexOption.IGNORE_CASE)
+private val HTML_MARK_REGEX = Regex("""<mark\b[^>]*>([\s\S]*?)<\/mark>""", RegexOption.IGNORE_CASE)
+private val HTML_UNDERLINE_REGEX = Regex("""<(u|ins)\b[^>]*>([\s\S]*?)<\/\1>""", RegexOption.IGNORE_CASE)
+private val HTML_SUP_REGEX = Regex("""<sup\b[^>]*>([\s\S]*?)<\/sup>""", RegexOption.IGNORE_CASE)
+private val HTML_SUB_REGEX = Regex("""<sub\b[^>]*>([\s\S]*?)<\/sub>""", RegexOption.IGNORE_CASE)
+private val HTML_SUMMARY_REGEX = Regex("""<summary\b[^>]*>([\s\S]*?)<\/summary>""", RegexOption.IGNORE_CASE)
+private val HTML_DETAILS_TAG_REGEX = Regex("""<\/?details\b[^>]*>""", RegexOption.IGNORE_CASE)
+private val MARKDOWN_HIGHLIGHT_REGEX = Regex("""(?<!=)==([^=\n]+)==(?!=)""")
+
+/**
+ * Replaces HTML line breaks, common inline HTML tags, ==highlight==, and HTML entities while protecting inline code spans.
+ */
+internal fun replaceHtmlBreaks(text: String): String {
+    if (!text.contains('<') && !text.contains('&') && !text.contains("==")) return text
+
+    val replaceInSegment: (String) -> String = { s ->
+        var out = s
+        if (out.contains('<')) {
+            out = HTML_BREAK_REGEX.replace(out, "\n")
+            out = HTML_BOLD_REGEX.replace(out, "**$2**")
+            out = HTML_ITALIC_REGEX.replace(out, "*$2*")
+            out = HTML_STRIKE_REGEX.replace(out, "~~$2~~")
+            out = HTML_CODE_REGEX.replace(out, "`$2`")
+            out = HTML_MARK_REGEX.replace(out, "**$1**")
+            out = HTML_UNDERLINE_REGEX.replace(out, "$2")
+            out = HTML_SUP_REGEX.replace(out) { m ->
+                MathSymbolProcessor.cleanMathExpression("^{${m.groupValues[1]}}")
+            }
+            out = HTML_SUB_REGEX.replace(out) { m ->
+                MathSymbolProcessor.cleanMathExpression("_{${m.groupValues[1]}}")
+            }
+            out = HTML_SUMMARY_REGEX.replace(out, "**▸ $1**\n")
+            out = HTML_DETAILS_TAG_REGEX.replace(out, "")
+        }
+        if (out.contains("==")) {
+            out = MARKDOWN_HIGHLIGHT_REGEX.replace(out, "**$1**")
+        }
+        if (out.contains('&')) {
+            out = out
+                .replace("&nbsp;", "\u00A0", ignoreCase = true)
+                .replace("&#160;", "\u00A0")
+                .replace("&mdash;", "—")
+                .replace("&ndash;", "–")
+                .replace("&hellip;", "…")
+                .replace("&rarr;", "→")
+                .replace("&larr;", "←")
+                .replace("&harr;", "↔")
+                .replace("&rArr;", "⇒")
+                .replace("&lArr;", "⇐")
+                .replace("&hArr;", "⇔")
+                .replace("&times;", "×")
+                .replace("&divide;", "÷")
+                .replace("&plusmn;", "±")
+                .replace("&le;", "≤")
+                .replace("&ge;", "≥")
+                .replace("&ne;", "≠")
+                .replace("&approx;", "≈")
+                .replace("&equiv;", "≡")
+                .replace("&infin;", "∞")
+                .replace("&bull;", "•")
+                .replace("&middot;", "·")
+                .replace("&deg;", "°")
+                .replace("&copy;", "©")
+                .replace("&reg;", "®")
+                .replace("&trade;", "™")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&#039;", "'")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&")
+        }
+        out
+    }
+
+    if (!text.contains('`')) {
+        return replaceInSegment(text)
+    }
+
+    return splitCodeSpans(text).joinToString("") { (content, isCode) ->
+        if (isCode) content else replaceInSegment(content)
+    }
+}
+
+private fun resolveSidecarGatewayUrl(rawUrl: String): String? {
+    val base = com.antigravity.mobile.data.service.ApiClient.defaultInstance?.currentBaseUrl?.trimEnd('/') ?: return null
+    val trimmed = rawUrl.removePrefix("sidecar://").trimStart('/')
+    return if (trimmed.isEmpty()) null else "$base/gateway/sidecar-ui/$trimmed"
+}

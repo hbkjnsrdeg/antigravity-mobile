@@ -1,0 +1,1638 @@
+import SwiftUI
+import Photos
+
+// MARK: - Desktop-Parity Tool Summary & Formatting Helpers
+
+enum DesktopToolLocale {
+    case zhHans
+    case zhHant
+    case ja
+    case tr
+    case en
+
+    static var current: DesktopToolLocale {
+        switch AppUILanguage.current {
+        case .zhHans: return .zhHans
+        case .zhHant: return .zhHant
+        case .ja: return .ja
+        case .tr: return .tr
+        case .en: return .en
+        }
+    }
+}
+
+enum DesktopToolSummaryFormatter {
+    static func formatSeconds(_ totalSecs: Int) -> String {
+        let clamped = max(1, totalSecs)
+        let m = clamped / 60
+        let s = clamped % 60
+        switch DesktopToolLocale.current {
+        case .zhHans:
+            if m > 0 {
+                return s > 0 ? "\(m)分\(s)秒" : "\(m)分钟"
+            }
+            return "\(clamped)秒"
+        case .zhHant:
+            if m > 0 {
+                return s > 0 ? "\(m)分\(s)秒" : "\(m)分鐘"
+            }
+            return "\(clamped)秒"
+        case .ja:
+            if m > 0 {
+                return s > 0 ? "\(m)分\(s)秒" : "\(m)分"
+            }
+            return "\(clamped)秒"
+        case .en:
+            if m > 0 {
+                return s > 0 ? "\(m)m \(s)s" : "\(m)m"
+            }
+            return "\(clamped)s"
+        case .tr:
+            if m > 0 {
+                return s > 0 ? "\(m)dk \(s)sn" : "\(m)dk"
+            }
+            return "\(clamped)sn"
+        }
+    }
+
+    static func shortThinkingDuration(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        // Proto3 duration like "14.231s" or "75.4s"
+        if trimmed.hasSuffix("s"), !trimmed.hasSuffix("ms"), !trimmed.contains("m"), !trimmed.contains("h") {
+            let numStr = String(trimmed.dropLast()).trimmingCharacters(in: .whitespaces)
+            if let secsDouble = Double(numStr) {
+                return formatSeconds(Int(secsDouble.rounded(.down)))
+            }
+        }
+        // Pre-formatted duration like "1m 26s" or "2m"
+        let parts = trimmed.split(separator: " ")
+        if parts.count == 2, parts[0].hasSuffix("m"), parts[1].hasSuffix("s"),
+           let m = Int(parts[0].dropLast()), let s = Int(parts[1].dropLast()) {
+            return formatSeconds(m * 60 + s)
+        }
+        if parts.count == 1, parts[0].hasSuffix("m"), let m = Int(parts[0].dropLast()) {
+            return formatSeconds(m * 60)
+        }
+        return trimmed
+    }
+
+    static func thinkingTitle(duration: String?, isRunning: Bool) -> String {
+        let locale = DesktopToolLocale.current
+        if isRunning {
+            switch locale {
+            case .zhHans: return "思考中..."
+            case .zhHant: return "思考中..."
+            case .ja: return "思考中..."
+            case .tr: return "Düşünüyor..."
+            case .en: return "Thinking..."
+            }
+        }
+        if let dur = shortThinkingDuration(duration) {
+            switch locale {
+            case .zhHans: return "已思考 \(dur)"
+            case .zhHant: return "已思考 \(dur)"
+            case .ja: return "\(dur) 思考"
+            case .tr: return "\(dur) düşündü"
+            case .en: return "Thought for \(dur)"
+            }
+        }
+        switch locale {
+        case .zhHans: return "思考过程"
+        case .zhHant: return "思考過程"
+        case .ja: return "思考プロセス"
+        case .tr: return "Düşünme Süreci"
+        case .en: return "Thought Process"
+        }
+    }
+
+    static func localizedPrefix(_ raw: String?) -> String {
+        guard let p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else {
+            return ""
+        }
+        let locale = DesktopToolLocale.current
+        if locale == .en { return p }
+        switch p.lowercased() {
+        case "analyzed":
+            switch locale { case .zhHans: return "已分析"; case .zhHant: return "已分析"; case .tr: return "İncelendi"; default: return "分析済み" }
+        case "analyzing":
+            switch locale { case .zhHans: return "正在分析"; case .zhHant: return "正在分析"; case .tr: return "İnceleniyor"; default: return "分析中" }
+        case "read":
+            switch locale { case .zhHans: return "已读取"; case .zhHant: return "已讀取"; case .tr: return "Okundu"; default: return "読み取り済み" }
+        case "reading":
+            switch locale { case .zhHans: return "正在读取"; case .zhHant: return "正在讀取"; case .tr: return "Okunuyor"; default: return "読み取り中" }
+        case "edited":
+            switch locale { case .zhHans: return "已编辑"; case .zhHant: return "已編輯"; case .tr: return "Düzenlendi"; default: return "編集済み" }
+        case "editing":
+            switch locale { case .zhHans: return "正在编辑"; case .zhHant: return "正在編輯"; case .tr: return "Düzenleniyor"; default: return "編集中" }
+        case "created":
+            switch locale { case .zhHans: return "已创建"; case .zhHant: return "已建立"; case .tr: return "Oluşturuldu"; default: return "作成済み" }
+        case "creating":
+            switch locale { case .zhHans: return "正在创建"; case .zhHant: return "正在建立"; case .tr: return "Oluşturuluyor"; default: return "作成中" }
+        case "deleted":
+            switch locale { case .zhHans: return "已删除"; case .zhHant: return "已刪除"; case .tr: return "Silindi"; default: return "削除済み" }
+        case "deleting":
+            switch locale { case .zhHans: return "正在删除"; case .zhHant: return "正在刪除"; case .tr: return "Siliniyor"; default: return "削除中" }
+        case "ran":
+            switch locale { case .zhHans: return "已运行"; case .zhHant: return "已執行"; case .tr: return "Çalıştırıldı"; default: return "実行済み" }
+        case "running":
+            switch locale { case .zhHans: return "正在运行"; case .zhHant: return "正在執行"; case .tr: return "Çalıştırılıyor"; default: return "実行中" }
+        case "run":
+            switch locale { case .zhHans: return "运行"; case .zhHant: return "執行"; case .tr: return "Çalıştır"; default: return "実行" }
+        case "searched":
+            switch locale { case .zhHans: return "已搜索"; case .zhHant: return "已搜尋"; case .tr: return "Arandı"; default: return "検索済み" }
+        case "searching":
+            switch locale { case .zhHans: return "正在搜索"; case .zhHant: return "正在搜尋"; case .tr: return "Aranıyor"; default: return "検索中" }
+        case "listed":
+            switch locale { case .zhHans: return "已浏览"; case .zhHant: return "已瀏覽"; case .tr: return "Listelendi"; default: return "一覧取得済み" }
+        case "listing":
+            switch locale { case .zhHans: return "正在浏览"; case .zhHant: return "正在瀏覽"; case .tr: return "Listeleniyor"; default: return "一覧取得中" }
+        case "rejected":
+            switch locale { case .zhHans: return "已拒绝"; case .zhHant: return "已拒絕"; case .tr: return "Reddedildi"; default: return "拒否済み" }
+        case "canceled":
+            switch locale { case .zhHans: return "已取消"; case .zhHant: return "已取消"; case .tr: return "İptal edildi"; default: return "キャンセル済み" }
+        case "interrupted":
+            switch locale { case .zhHans: return "已中断"; case .zhHant: return "已中斷"; case .tr: return "Kesildi"; default: return "中断" }
+        case "errored":
+            switch locale { case .zhHans: return "执行出错"; case .zhHant: return "執行出錯"; case .tr: return "Hata"; default: return "エラー" }
+        case "canceled edit to":
+            switch locale { case .zhHans: return "已取消编辑"; case .zhHant: return "已取消編輯"; case .tr: return "Düzenleme iptal"; default: return "編集キャンセル" }
+        case "canceled creation of":
+            switch locale { case .zhHans: return "已取消创建"; case .zhHant: return "已取消建立"; case .tr: return "Oluşturma iptal"; default: return "作成キャンセル" }
+        case "canceled deletion of":
+            switch locale { case .zhHans: return "已取消删除"; case .zhHant: return "已取消刪除"; case .tr: return "Silme iptal"; default: return "削除キャンセル" }
+        default: return p
+        }
+    }
+
+    static func resultsBadge(_ count: Int) -> String {
+        switch DesktopToolLocale.current {
+        case .zhHans: return "\(count) 条结果"
+        case .zhHant: return "\(count) 筆結果"
+        case .ja: return "\(count) 件"
+        case .tr: return "\(count) sonuç"
+        case .en: return count == 1 ? "1 result" : "\(count) results"
+        }
+    }
+
+    static func hiddenLinesText(_ count: Int) -> String {
+        switch DesktopToolLocale.current {
+        case .zhHans: return "…（上方已省略 \(count) 行）"
+        case .zhHant: return "…（上方已省略 \(count) 行）"
+        case .ja: return "…（上部の \(count) 行を省略）"
+        case .tr: return "… (yukarıdaki \(count) satır gizlendi)"
+        case .en: return "… (\(count) \(count == 1 ? "line" : "lines") above hidden)"
+        }
+    }
+
+    /// Mirrors Antigravity Desktop `KUc` + `D5b` completed tool-group header summary.
+    static func completedSummary(
+        count: Int,
+        tools: [String],
+        toolDetails: [ToolDetailItem]?,
+        thinking: String?,
+        thinkingDuration: String?,
+        thinkingBlocks: [ThinkingBlockItem]?
+    ) -> String {
+        let locale = DesktopToolLocale.current
+        let details = toolDetails ?? []
+
+        // Thinking-only batch (no tool operations)
+        let effectiveToolCount = max(details.count, max(count, tools.count))
+        if effectiveToolCount == 0 {
+            let bestDur = thinkingBlocks?.last(where: { !($0.duration ?? "").isEmpty })?.duration ?? thinkingDuration
+            if !(thinking ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(thinkingBlocks?.isEmpty ?? true) {
+                return thinkingTitle(duration: bestDur, isRunning: false)
+            }
+            switch locale {
+            case .zhHans: return "已完成"
+            case .zhHant: return "已完成"
+            case .ja: return "完了"
+            case .tr: return "Tamamlandı"
+            case .en: return "Done"
+            }
+        }
+
+        // Classify items matching desktop mY / D5b: explored (other/read/list/search), terminal, edit
+        var exploredCount = 0
+        var exploredFileKeys = Set<String>()
+        var exploredFileCount = 0
+        var exploredArtifactCount = 0
+
+        var terminalCount = 0
+
+        var editCount = 0
+        var editFileKeys = Set<String>()
+        var editFileCount = 0
+        var editArtifactCount = 0
+
+        if !details.isEmpty {
+            for item in details {
+                let kind = resolvedKind(for: item)
+                if item.status.lowercased() == "error" { continue }
+                switch kind {
+                case "terminal":
+                    terminalCount += 1
+                case "edit":
+                    editCount += 1
+                    let key = (item.fileUri ?? item.fileName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !key.isEmpty {
+                        if editFileKeys.insert(key).inserted {
+                            if item.isArtifact == true { editArtifactCount += 1 } else { editFileCount += 1 }
+                        }
+                    } else {
+                        editFileCount += 1
+                    }
+                default:
+                    exploredCount += 1
+                    if kind == "read" || kind == "list" {
+                        let key = (item.fileUri ?? item.fileName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !key.isEmpty {
+                            if exploredFileKeys.insert(key).inserted {
+                                if item.isArtifact == true { exploredArtifactCount += 1 } else { exploredFileCount += 1 }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for rawName in tools {
+                let lower = rawName.lowercased()
+                if lower.contains("command") || lower == "run_command" || lower == "shell_command" {
+                    terminalCount += 1
+                } else if lower.contains("edit") || lower.contains("write") || lower.contains("replace") || lower.contains("create_file") || lower.contains("delete_file") {
+                    editCount += 1
+                    editFileCount += 1
+                } else {
+                    exploredCount += 1
+                    if lower.contains("file") || lower.contains("read") || lower.contains("view") || lower.contains("dir") {
+                        exploredFileCount += 1
+                    }
+                }
+            }
+        }
+
+        func targetNoun(files: Int, artifacts: Int) -> String {
+            switch locale {
+            case .zhHans:
+                if files > 0 { return "文件" }
+                if artifacts > 0 { return "文档" }
+                return ""
+            case .zhHant:
+                if files > 0 { return "檔案" }
+                if artifacts > 0 { return "文件" }
+                return ""
+            case .ja:
+                if files > 0 { return "ファイル" }
+                if artifacts > 0 { return "ドキュメント" }
+                return ""
+            case .tr:
+                if files > 0 { return (files + artifacts) == 1 ? "dosya" : "dosyalar" }
+                if artifacts > 0 { return artifacts == 1 ? "çıktı" : "çıktılar" }
+                return ""
+            case .en:
+                if files > 0 { return (files + artifacts) == 1 ? "file" : "files" }
+                if artifacts > 0 { return artifacts == 1 ? "artifact" : "artifacts" }
+                return ""
+            }
+        }
+
+        var parts: [String] = []
+        if exploredCount > 0 {
+            let noun = targetNoun(files: exploredFileCount, artifacts: exploredArtifactCount)
+            switch locale {
+            case .zhHans:
+                parts.append(noun.isEmpty ? "已探索" : "已浏览\(noun)")
+            case .zhHant:
+                parts.append(noun.isEmpty ? "已探索" : "已瀏覽\(noun)")
+            case .ja:
+                parts.append(noun.isEmpty ? "調査済み" : "\(noun)を調査")
+            case .tr:
+                parts.append(noun.isEmpty ? "İncelendi" : "\(noun.prefix(1).uppercased() + noun.dropFirst()) incelendi")
+            case .en:
+                parts.append(noun.isEmpty ? "Explored" : "Explored \(noun)")
+            }
+        }
+        if terminalCount > 0 {
+            switch locale {
+            case .zhHans:
+                parts.append(parts.isEmpty ? "已运行命令" : "运行命令")
+            case .zhHant:
+                parts.append(parts.isEmpty ? "已執行指令" : "執行指令")
+            case .ja:
+                parts.append("コマンドを実行")
+            case .tr:
+                let cmdLabel = terminalCount == 1 ? "komut" : "komutlar"
+                parts.append(parts.isEmpty ? "\(cmdLabel.prefix(1).uppercased() + cmdLabel.dropFirst()) çalıştırıldı" : "\(cmdLabel) çalıştırıldı")
+            case .en:
+                let verb = parts.isEmpty ? "Ran" : "ran"
+                parts.append("\(verb) \(terminalCount == 1 ? "command" : "commands")")
+            }
+        }
+        if editCount > 0 {
+            let noun = targetNoun(files: editFileCount, artifacts: editArtifactCount)
+            switch locale {
+            case .zhHans:
+                let verb = parts.isEmpty ? "已编辑" : "编辑"
+                parts.append(noun.isEmpty ? "\(verb)文件" : "\(verb)\(noun)")
+            case .zhHant:
+                let verb = parts.isEmpty ? "已編輯" : "編輯"
+                parts.append(noun.isEmpty ? "\(verb)檔案" : "\(verb)\(noun)")
+            case .ja:
+                parts.append(noun.isEmpty ? "ファイルを編集" : "\(noun)を編集")
+            case .tr:
+                let target = noun.isEmpty ? "dosyalar" : noun
+                parts.append(parts.isEmpty ? "\(target.prefix(1).uppercased() + target.dropFirst()) düzenlendi" : "\(target) düzenlendi")
+            case .en:
+                let verb = parts.isEmpty ? "Edited" : "edited"
+                parts.append(noun.isEmpty ? "\(verb) files" : "\(verb) \(noun)")
+            }
+        }
+
+        if !parts.isEmpty {
+            switch locale {
+            case .zhHans, .zhHant: return parts.joined(separator: "、")
+            case .ja: return parts.joined(separator: "・")
+            case .en, .tr: return parts.joined(separator: ", ")
+            }
+        }
+
+        switch locale {
+        case .zhHans: return "已完成 \(effectiveToolCount) 项操作"
+        case .zhHant: return "已完成 \(effectiveToolCount) 項操作"
+        case .ja: return "\(effectiveToolCount) 件の操作を完了"
+        case .tr: return "\(effectiveToolCount) işlem tamamlandı"
+        case .en: return effectiveToolCount == 1 ? "Completed 1 action" : "Completed \(effectiveToolCount) actions"
+        }
+    }
+
+    static func resolvedKind(for item: ToolDetailItem) -> String {
+        if let k = item.kind, !k.isEmpty { return k }
+        let lower = item.name.lowercased()
+        if lower == "run_command" || lower == "shell_command" || lower == "command" || lower == "command_status" {
+            return "terminal"
+        }
+        if lower == "read_file" || lower == "view_file" || lower == "read_url_content" {
+            return "read"
+        }
+        if lower == "edit_file" || lower == "write_file" || lower == "write_to_file" ||
+            lower == "replace_file_content" || lower == "multi_replace_file_content" ||
+            lower == "create_file" || lower == "delete_file" || lower == "code_action" {
+            return "edit"
+        }
+        if lower == "list_dir" || lower == "list_directory" {
+            return "list"
+        }
+        if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+            return "search"
+        }
+        if lower.hasPrefix("mcp_") || lower == "call_mcp_tool" || lower == "mcp_tool" {
+            return "mcp"
+        }
+        return "other"
+    }
+
+    /// Client-side safety fallback for legacy cached `ToolDetailItem` payloads where `summary`
+    /// contained raw JSON like `{"EndLine":650,"Path":"/Users/.../StreamPayload.kt"}`.
+    static func normalizedLegacyFields(for item: ToolDetailItem) -> (
+        kind: String,
+        prefix: String,
+        title: String,
+        fileUri: String?,
+        fileName: String?,
+        startLine: Int?,
+        endLine: Int?,
+        command: String?
+    ) {
+        let kind = resolvedKind(for: item)
+        var prefix = item.prefix ?? ""
+        var title = item.title ?? ""
+        var fileUri = item.fileUri
+        var fileName = item.fileName
+        var startLine = item.startLine
+        var endLine = item.endLine
+        var command = item.command
+
+        let rawSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawSummary.hasPrefix("{"),
+           let data = rawSummary.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if fileName == nil, let p = (obj["Path"] ?? obj["AbsolutePath"] ?? obj["TargetFile"] ?? obj["path"] ?? obj["DirectoryPath"]) as? String, !p.isEmpty {
+                let clean = p.hasPrefix("file://") ? p : "file://" + p
+                fileUri = fileUri ?? clean
+                fileName = URL(fileURLWithPath: p.replacingOccurrences(of: "file://", with: "")).lastPathComponent
+            }
+            if startLine == nil, let s = obj["StartLine"] as? Int, s > 0 { startLine = s }
+            if endLine == nil, let e = obj["EndLine"] as? Int, e > 0 { endLine = e }
+            if command == nil, let c = (obj["CommandLine"] ?? obj["commandLine"] ?? obj["command"]) as? String, !c.isEmpty {
+                command = c
+            }
+            if title.isEmpty, let ts = (obj["toolSummary"] ?? obj["Query"] ?? obj["query"] ?? obj["Pattern"]) as? String, !ts.isEmpty {
+                title = ts
+            }
+        } else if title.isEmpty && fileName == nil && command == nil && !rawSummary.isEmpty {
+            if kind == "terminal" {
+                command = rawSummary
+            } else if !rawSummary.hasPrefix("{") {
+                title = rawSummary
+            }
+        }
+
+        if prefix.isEmpty {
+            let running = item.status.lowercased() == "running"
+            switch kind {
+            case "read", "list": prefix = running ? "Analyzing" : "Analyzed"
+            case "edit": prefix = running ? "Editing" : "Edited"
+            case "terminal": prefix = running ? "Running" : "Ran"
+            case "search": prefix = running ? "Searching" : "Searched"
+            default: break
+            }
+        }
+        return (kind, prefix, title, fileUri, fileName, startLine, endLine, command)
+    }
+
+    static func lineRangeSuffix(start: Int?, end: Int?) -> String {
+        let s = start ?? 0
+        let e = end ?? 0
+        if s > 0 && e > 0 && e != s { return "#L\(s)-\(e)" }
+        if s > 0 { return "#L\(s)" }
+        if e > 0 { return "#L1-\(e)" }
+        return ""
+    }
+}
+
+// MARK: - Chronological Timeline Entry (Interleaved Thinking + Tools)
+
+enum DesktopTimelineEntry: Identifiable {
+    case thinking(id: String, stepIndex: Int, text: String, duration: String?, isRunning: Bool)
+    case tool(id: String, stepIndex: Int, detail: ToolDetailItem)
+    case fallbackTool(id: String, name: String)
+
+    var id: String {
+        switch self {
+        case .thinking(let id, _, _, _, _): return id
+        case .tool(let id, _, _): return id
+        case .fallbackTool(let id, _): return id
+        }
+    }
+
+    static func build(
+        thinking: String?,
+        thinkingDuration: String?,
+        thinkingBlocks: [ThinkingBlockItem]?,
+        toolDetails: [ToolDetailItem]?,
+        fallbackTools: [String]
+    ) -> [DesktopTimelineEntry] {
+        var entries: [(order: Int, subOrder: Int, entry: DesktopTimelineEntry)] = []
+
+        if let blocks = thinkingBlocks, !blocks.isEmpty {
+            for (i, blk) in blocks.enumerated() {
+                let text = blk.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                let isRunning = (blk.status ?? "").lowercased() == "running"
+                entries.append((
+                    order: blk.stepIndex,
+                    subOrder: i * 2,
+                    entry: .thinking(
+                        id: "think-\(blk.stepIndex)-\(i)",
+                        stepIndex: blk.stepIndex,
+                        text: text,
+                        duration: blk.duration,
+                        isRunning: isRunning
+                    )
+                ))
+            }
+        } else if let legacyThink = thinking?.trimmingCharacters(in: .whitespacesAndNewlines), !legacyThink.isEmpty {
+            entries.append((
+                order: -1,
+                subOrder: 0,
+                entry: .thinking(
+                    id: "think-legacy",
+                    stepIndex: -1,
+                    text: legacyThink,
+                    duration: thinkingDuration,
+                    isRunning: false
+                )
+            ))
+        }
+
+        if let details = toolDetails, !details.isEmpty {
+            for (i, detail) in details.enumerated() {
+                let stepIdx = detail.stepIndex ?? (10_000 + i)
+                entries.append((
+                    order: stepIdx,
+                    subOrder: i * 2 + 1,
+                    entry: .tool(
+                        id: "tool-\(stepIdx)-\(i)",
+                        stepIndex: stepIdx,
+                        detail: detail
+                    )
+                ))
+            }
+        } else if !fallbackTools.isEmpty {
+            for (i, name) in fallbackTools.enumerated() {
+                entries.append((
+                    order: 10_000 + i,
+                    subOrder: i * 2 + 1,
+                    entry: .fallbackTool(id: "fb-\(i)", name: name)
+                ))
+            }
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.order != rhs.order { return lhs.order < rhs.order }
+            return lhs.subOrder < rhs.subOrder
+        }
+        return entries.map(\.entry)
+    }
+}
+
+// MARK: - Shared Desktop-Parity Expanded Timeline List
+
+public struct DesktopToolTimelineListView: View {
+    public let thinking: String?
+    public let thinkingDuration: String?
+    public let thinkingBlocks: [ThinkingBlockItem]?
+    public let toolDetails: [ToolDetailItem]?
+    public let fallbackTools: [String]
+    public let isParentExpanded: Bool
+
+    @State private var translatedToolTitles: [String: String] = [:]
+    @State private var inFlightToolTitles: Set<String> = []
+    @State private var toolTranslateTask: Task<Void, Never>? = nil
+
+    public init(
+        thinking: String? = nil,
+        thinkingDuration: String? = nil,
+        thinkingBlocks: [ThinkingBlockItem]? = nil,
+        toolDetails: [ToolDetailItem]? = nil,
+        fallbackTools: [String] = [],
+        isParentExpanded: Bool = true
+    ) {
+        self.thinking = thinking
+        self.thinkingDuration = thinkingDuration
+        self.thinkingBlocks = thinkingBlocks
+        self.toolDetails = toolDetails
+        self.fallbackTools = fallbackTools
+        self.isParentExpanded = isParentExpanded
+    }
+
+    private var entries: [DesktopTimelineEntry] {
+        DesktopTimelineEntry.build(
+            thinking: thinking,
+            thinkingDuration: thinkingDuration,
+            thinkingBlocks: thinkingBlocks,
+            toolDetails: toolDetails,
+            fallbackTools: fallbackTools
+        )
+    }
+
+    private var isThinkingOnly: Bool {
+        let hasTools = !(toolDetails?.isEmpty ?? true) || !fallbackTools.isEmpty
+        return !hasTools
+    }
+
+    private var toolTitlesSignature: String {
+        guard let details = toolDetails, !details.isEmpty else { return "" }
+        return details.compactMap { item -> String? in
+            let norm = DesktopToolSummaryFormatter.normalizedLegacyFields(for: item)
+            guard norm.fileName == nil, !norm.title.isEmpty else { return nil }
+            return norm.title
+        }.joined(separator: "\u{1F}")
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(entries) { entry in
+                switch entry {
+                case .thinking(_, _, let text, let duration, let isRunning):
+                    DesktopThinkingStepRowView(
+                        text: text,
+                        duration: duration,
+                        isRunning: isRunning,
+                        initiallyExpanded: isThinkingOnly,
+                        isParentExpanded: isParentExpanded
+                    )
+                case .tool(_, _, let detail):
+                    DesktopToolStepRowView(
+                        detail: detail,
+                        isParentExpanded: isParentExpanded,
+                        translatedHeaderTitle: translatedTitle(for: detail)
+                    )
+                case .fallbackTool(_, let name):
+                    HStack(spacing: 6) {
+                        Text(ToolLocalization.localizedName(for: name))
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 4)
+                }
+            }
+        }
+        .padding(.leading, 12)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .onAppear {
+            triggerToolTitlesTranslationIfNeeded()
+        }
+        .onDisappear {
+            toolTranslateTask?.cancel()
+            toolTranslateTask = nil
+        }
+        .onChange(of: isParentExpanded) { _, expanded in
+            if expanded {
+                triggerToolTitlesTranslationIfNeeded()
+            } else {
+                toolTranslateTask?.cancel()
+            }
+        }
+        .onChange(of: toolTitlesSignature) { _, _ in
+            if isParentExpanded {
+                triggerToolTitlesTranslationIfNeeded()
+            }
+        }
+        .onChange(of: AIAssistManager.shared.prefs.stepDetailTranslateEnabled) { _, enabled in
+            if enabled && isParentExpanded {
+                triggerToolTitlesTranslationIfNeeded()
+            } else if !enabled {
+                toolTranslateTask?.cancel()
+            }
+        }
+    }
+
+    private func translatedTitle(for detail: ToolDetailItem) -> String? {
+        let assist = AIAssistManager.shared
+        guard assist.isStepDetailTranslateActive else { return nil }
+        let norm = DesktopToolSummaryFormatter.normalizedLegacyFields(for: detail)
+        guard norm.fileName == nil, !norm.title.isEmpty else { return nil }
+        let key = norm.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let local = translatedToolTitles[key] {
+            return local
+        }
+        return assist.cachedStepDetailTranslation(kind: "tool_title", text: key)
+    }
+
+    private func triggerToolTitlesTranslationIfNeeded() {
+        let assist = AIAssistManager.shared
+        guard isParentExpanded,
+              assist.isStepDetailTranslateActive,
+              let details = toolDetails, !details.isEmpty else {
+            return
+        }
+
+        var uniqueTitles: [String] = []
+        var seen = Set<String>()
+        for item in details {
+            let norm = DesktopToolSummaryFormatter.normalizedLegacyFields(for: item)
+            guard norm.fileName == nil else { continue }
+            let clean = norm.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty,
+                  AIAssistManager.needsStepDetailTranslation(clean),
+                  assist.cachedStepDetailTranslation(kind: "tool_title", text: clean) == nil,
+                  translatedToolTitles[clean] == nil,
+                  !inFlightToolTitles.contains(clean),
+                  seen.insert(clean).inserted else {
+                continue
+            }
+            uniqueTitles.append(clean)
+        }
+        guard !uniqueTitles.isEmpty else { return }
+
+        toolTranslateTask?.cancel()
+        toolTranslateTask = Task { @MainActor in
+            // 轻微防抖 280ms 合并同一轮连续刷新的多个工具摘要，绝不取消已发出的 HTTP 请求
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled, isParentExpanded else { return }
+            let toTranslate = uniqueTitles.filter {
+                translatedToolTitles[$0] == nil &&
+                !inFlightToolTitles.contains($0) &&
+                assist.cachedStepDetailTranslation(kind: "tool_title", text: $0) == nil
+            }
+            guard !toTranslate.isEmpty else { return }
+            inFlightToolTitles.formUnion(toTranslate)
+            let batch = toTranslate.enumerated().map { idx, t in
+                (id: "tt_\(idx)", kind: "tool_title", text: t)
+            }
+            Task { @MainActor in
+                defer { inFlightToolTitles.subtract(toTranslate) }
+                let map = await assist.translateStepDetailsOnDemand(
+                    items: batch,
+                    force: false,
+                    sourceModule: "ios.tool_title_expand"
+                )
+                guard !map.isEmpty else { return }
+                for (idx, orig) in toTranslate.enumerated() {
+                    if let tr = map["tt_\(idx)"] {
+                        translatedToolTitles[orig] = tr
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Borderless Thinking Step Row (Matches Desktop `rTc`, with Lazy On-Expand Translation)
+
+private struct DesktopThinkingStepRowView: View {
+    let text: String
+    let duration: String?
+    let isRunning: Bool
+    let isParentExpanded: Bool
+    @State private var isExpanded: Bool
+    @State private var translatedByParagraph: [String: String] = [:]
+    @State private var activeTranslateOps: Int = 0
+    @State private var showOriginal: Bool = false
+    @State private var sealedTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var inFlightSealed: Set<String> = []
+    @State private var tailDebounceTask: Task<Void, Never>? = nil
+
+    init(
+        text: String,
+        duration: String?,
+        isRunning: Bool,
+        initiallyExpanded: Bool = false,
+        isParentExpanded: Bool = true
+    ) {
+        self.text = text
+        self.duration = duration
+        self.isRunning = isRunning
+        self.isParentExpanded = isParentExpanded
+        self._isExpanded = State(initialValue: initiallyExpanded)
+    }
+
+    private var titleText: String {
+        DesktopToolSummaryFormatter.thinkingTitle(duration: duration, isRunning: isRunning)
+    }
+
+    private var isTranslating: Bool {
+        activeTranslateOps > 0
+    }
+
+    private var paragraphs: [String] {
+        text.components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Zero UI chrome when stepDetailTranslateEnabled is OFF, Demo Mode, unpaired, or English device.
+    private var canOfferTranslation: Bool {
+        let assist = AIAssistManager.shared
+        return assist.isStepDetailTranslateActive
+            && AIAssistManager.needsStepDetailTranslation(text)
+    }
+
+    private var hasAnyTranslation: Bool {
+        let assist = AIAssistManager.shared
+        guard assist.isStepDetailTranslateActive else { return false }
+        return paragraphs.contains { p in
+            translatedByParagraph[p] != nil || assist.cachedStepDetailTranslation(kind: "thought", text: p) != nil
+        }
+    }
+
+    private var displayedText: String {
+        let assist = AIAssistManager.shared
+        guard assist.isStepDetailTranslateActive, !showOriginal else { return text }
+        let parts = paragraphs
+        guard !parts.isEmpty else { return text }
+        var anyTranslated = false
+        let mapped = parts.map { p -> String in
+            if let tr = translatedByParagraph[p] ?? assist.cachedStepDetailTranslation(kind: "thought", text: p) {
+                anyTranslated = true
+                return tr
+            }
+            return p
+        }
+        return anyTranslated ? mapped.joined(separator: "\n\n") : text
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.26, dampingFraction: 1.0)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(titleText)
+                            .font(.system(size: 12.5, weight: .regular))
+                            .foregroundColor(.secondary)
+                            .pulsingOpacity(isActive: isRunning, minOpacity: 0.55, period: 2.4)
+                            .lineLimit(1)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(.secondary.opacity(0.65))
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isExpanded && canOfferTranslation {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if hasAnyTranslation {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showOriginal.toggle()
+                            }
+                        } else if !isTranslating {
+                            scheduleTranslation(forceManual: true, immediate: true)
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            if isTranslating {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.72)
+                                Text(String(localized: "翻译中"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                            } else if hasAnyTranslation {
+                                Image(systemName: "character.bubble.fill")
+                                    .font(.system(size: 9.5))
+                                Text(showOriginal ? String(localized: "看译文") : String(localized: "原文"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                            } else {
+                                Image(systemName: "character.bubble")
+                                    .font(.system(size: 9.5))
+                                Text(String(localized: "翻译"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundColor(hasAnyTranslation && !showOriginal ? .indigo : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule()
+                                .fill(hasAnyTranslation && !showOriginal ? Color.indigo.opacity(0.12) : Color(uiColor: .tertiarySystemFill))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 4)
+                }
+            }
+
+            AccordionRevealContainer(isExpanded: isExpanded, topSpacing: 2) {
+                HStack(alignment: .top, spacing: 8) {
+                    Rectangle()
+                        .fill(Color.secondary.opacity(0.24))
+                        .frame(width: 1.5)
+                        .padding(.vertical, 2)
+
+                    Text(displayedText)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contextMenu {
+                            if hasAnyTranslation {
+                                Button {
+                                    showOriginal.toggle()
+                                } label: {
+                                    Label(
+                                        showOriginal ? String(localized: "查看译文") : String(localized: "查看原文"),
+                                        systemImage: "character.bubble"
+                                    )
+                                }
+                            }
+                        }
+                }
+                .padding(.leading, 6)
+                .padding(.trailing, 4)
+                .padding(.bottom, 6)
+            }
+        }
+        .onAppear {
+            if isParentExpanded && isExpanded {
+                scheduleTranslation(forceManual: false, immediate: !isRunning)
+            }
+        }
+        .onDisappear {
+            cancelAllTranslationTasks()
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            if expanded && isParentExpanded {
+                scheduleTranslation(forceManual: false, immediate: !isRunning)
+            } else if !expanded {
+                cancelAllTranslationTasks()
+            }
+        }
+        .onChange(of: isParentExpanded) { _, parentExpanded in
+            if parentExpanded && isExpanded {
+                scheduleTranslation(forceManual: false, immediate: !isRunning)
+            } else if !parentExpanded {
+                cancelAllTranslationTasks()
+            }
+        }
+        .onChange(of: isRunning) { wasRunning, nowRunning in
+            // 思考流式输出刚结束时，将最后一段一次性补齐翻译
+            if wasRunning && !nowRunning && isParentExpanded && isExpanded {
+                scheduleTranslation(forceManual: false, immediate: true)
+            }
+        }
+        .onChange(of: text) { _, _ in
+            guard isParentExpanded && isExpanded else { return }
+            // 流式过程中：已封口段落独立 Task 不被打断，末尾段独立 1.8s 防抖，彻底消除取消风暴
+            scheduleTranslation(forceManual: false, immediate: !isRunning)
+        }
+        .onChange(of: AIAssistManager.shared.prefs.stepDetailTranslateEnabled) { _, enabled in
+            if enabled && isParentExpanded && isExpanded {
+                scheduleTranslation(forceManual: false, immediate: !isRunning)
+            } else if !enabled {
+                cancelAllTranslationTasks()
+            }
+        }
+    }
+
+    private func cancelAllTranslationTasks() {
+        tailDebounceTask?.cancel()
+        tailDebounceTask = nil
+        for task in sealedTasks.values {
+            task.cancel()
+        }
+        sealedTasks.removeAll()
+        inFlightSealed.removeAll()
+        activeTranslateOps = 0
+    }
+
+    private func launchSealedBatch(_ batch: [String], forceManual: Bool) {
+        guard !batch.isEmpty else { return }
+        let assist = AIAssistManager.shared
+        let taskID = UUID()
+        for p in batch {
+            inFlightSealed.insert(p)
+        }
+        activeTranslateOps += 1
+        sealedTasks[taskID] = Task { @MainActor in
+            defer {
+                for p in batch {
+                    inFlightSealed.remove(p)
+                }
+                sealedTasks.removeValue(forKey: taskID)
+                activeTranslateOps = max(0, activeTranslateOps - 1)
+            }
+            let items = batch.enumerated().map { idx, p in
+                (id: "sp_\(idx)", kind: "thought", text: p)
+            }
+            let res = await assist.translateStepDetailsOnDemand(
+                items: items,
+                force: forceManual,
+                sourceModule: forceManual ? "ios.thought_manual" : "ios.thought_expand"
+            )
+            guard !Task.isCancelled else { return }
+            if !res.isEmpty {
+                if forceManual { showOriginal = false }
+                for (idx, p) in batch.enumerated() {
+                    if let tr = res["sp_\(idx)"] {
+                        translatedByParagraph[p] = tr
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleTranslation(forceManual: Bool, immediate: Bool) {
+        let assist = AIAssistManager.shared
+        guard assist.isStepDetailTranslateActive else { return }
+
+        let allParas = paragraphs
+        guard !allParas.isEmpty else { return }
+
+        // 1. 流式思考进行中：已遇到 `\n\n` 封口的段落独立发起翻译，绝不被后续流式 delta 取消打断。
+        if isRunning && !forceManual {
+            let sealedParas = Array(allParas.dropLast())
+            let uncachedSealed = sealedParas.filter { p in
+                AIAssistManager.needsStepDetailTranslation(p)
+                    && translatedByParagraph[p] == nil
+                    && !inFlightSealed.contains(p)
+                    && assist.cachedStepDetailTranslation(kind: "thought", text: p) == nil
+            }
+            if !uncachedSealed.isEmpty {
+                launchSealedBatch(uncachedSealed, forceManual: false)
+            }
+
+            // 仅对正在流式追加的末尾段落做独立的 1.8s 静默防抖，不影响已封口段落的在途请求
+            tailDebounceTask?.cancel()
+            tailDebounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled, isParentExpanded, isExpanded, assist.isStepDetailTranslateActive else { return }
+                let latestParas = paragraphs
+                let uncachedTail = latestParas.filter { p in
+                    AIAssistManager.needsStepDetailTranslation(p)
+                        && translatedByParagraph[p] == nil
+                        && !inFlightSealed.contains(p)
+                        && assist.cachedStepDetailTranslation(kind: "thought", text: p) == nil
+                }
+                guard !uncachedTail.isEmpty else { return }
+                activeTranslateOps += 1
+                defer { activeTranslateOps = max(0, activeTranslateOps - 1) }
+                let items = uncachedTail.enumerated().map { idx, p in
+                    (id: "tp_\(idx)", kind: "thought", text: p)
+                }
+                let res = await assist.translateStepDetailsOnDemand(
+                    items: items,
+                    force: false,
+                    sourceModule: "ios.thought_expand"
+                )
+                guard !Task.isCancelled else { return }
+                for (idx, p) in uncachedTail.enumerated() {
+                    if let tr = res["tp_\(idx)"] {
+                        translatedByParagraph[p] = tr
+                    }
+                }
+            }
+            return
+        }
+
+        // 2. 非流式或手动重试：取消残留尾部防抖，将尚未翻译的段落批量补齐
+        tailDebounceTask?.cancel()
+        tailDebounceTask = Task { @MainActor in
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, isParentExpanded, isExpanded, assist.isStepDetailTranslateActive else { return }
+            }
+            let latestParas = paragraphs
+            let uncached = latestParas.filter { p in
+                AIAssistManager.needsStepDetailTranslation(p)
+                    && translatedByParagraph[p] == nil
+                    && !inFlightSealed.contains(p)
+                    && assist.cachedStepDetailTranslation(kind: "thought", text: p) == nil
+            }
+            guard !uncached.isEmpty else { return }
+            activeTranslateOps += 1
+            defer { activeTranslateOps = max(0, activeTranslateOps - 1) }
+            let items = uncached.enumerated().map { idx, p in
+                (id: "p_\(idx)", kind: "thought", text: p)
+            }
+            let res = await assist.translateStepDetailsOnDemand(
+                items: items,
+                force: forceManual,
+                sourceModule: forceManual ? "ios.thought_manual" : "ios.thought_expand"
+            )
+            guard !Task.isCancelled else { return }
+            if !res.isEmpty {
+                showOriginal = false
+                for (idx, p) in uncached.enumerated() {
+                    if let tr = res["p_\(idx)"] {
+                        translatedByParagraph[p] = tr
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Borderless Desktop-Parity Tool Step Row (Matches Desktop `n4` + `q4` + `P7c`/`T7c`)
+
+private struct DesktopToolStepRowView: View {
+    @Environment(\.openURL) private var openURL
+    let detail: ToolDetailItem
+    var isParentExpanded: Bool = true
+    var translatedHeaderTitle: String? = nil
+    @State private var isExpanded: Bool = false
+    @State private var translatedBodyByParagraph: [String: String] = [:]
+    @State private var isTranslatingBody: Bool = false
+    @State private var showOriginalBody: Bool = false
+    @State private var bodyTranslateTask: Task<Void, Never>? = nil
+
+    private var norm: (
+        kind: String,
+        prefix: String,
+        title: String,
+        fileUri: String?,
+        fileName: String?,
+        startLine: Int?,
+        endLine: Int?,
+        command: String?
+    ) {
+        DesktopToolSummaryFormatter.normalizedLegacyFields(for: detail)
+    }
+
+    private var isRunning: Bool {
+        detail.status.lowercased() == "running"
+    }
+
+    private var isError: Bool {
+        let st = detail.status.lowercased()
+        if st.contains("err") || st.contains("fail") { return true }
+        if let ec = detail.exitCode, ec != 0 { return true }
+        return false
+    }
+
+    private var hasTerminalCard: Bool {
+        let cmd = norm.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let out = detail.output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !cmd.isEmpty || !out.isEmpty || (detail.numLinesAbove ?? 0) > 0
+    }
+
+    private var hasMarkdownBody: Bool {
+        !(detail.markdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var hasErrorBody: Bool {
+        !(detail.errorText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var isExpandable: Bool {
+        hasTerminalCard || hasMarkdownBody || hasErrorBody
+    }
+
+    private var openableFileURL: URL? {
+        guard !isExpandable, let raw = norm.fileUri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let u = URL(string: raw), u.scheme != nil {
+            return u
+        }
+        if raw.hasPrefix("/") {
+            return URL(fileURLWithPath: raw)
+        }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isExpandable {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.26, dampingFraction: 1.0)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    headerLine
+                }
+                .buttonStyle(.plain)
+
+                AccordionRevealContainer(isExpanded: isExpanded, topSpacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if hasTerminalCard {
+                            DesktopTerminalCardView(
+                                command: norm.command ?? "",
+                                cwd: detail.cwd,
+                                output: detail.output,
+                                numLinesAbove: detail.numLinesAbove ?? 0,
+                                exitCode: detail.exitCode
+                            )
+                        }
+                        if let md = detail.markdown?.trimmingCharacters(in: .whitespacesAndNewlines), !md.isEmpty {
+                            let assist = AIAssistManager.shared
+                            let mdParas = markdownParagraphs(md)
+                            let hasBodyTr = assist.isStepDetailTranslateActive && mdParas.contains { p in
+                                translatedBodyByParagraph[p] != nil || assist.cachedStepDetailTranslation(kind: "tool_body", text: p) != nil
+                            }
+                            let resolvedMd: String = {
+                                guard assist.isStepDetailTranslateActive, !showOriginalBody, !mdParas.isEmpty else { return md }
+                                var anyTr = false
+                                let mapped = mdParas.map { p -> String in
+                                    if let tr = translatedBodyByParagraph[p] ?? assist.cachedStepDetailTranslation(kind: "tool_body", text: p) {
+                                        anyTr = true
+                                        return tr
+                                    }
+                                    return p
+                                }
+                                return anyTr ? mapped.joined(separator: "\n\n") : md
+                            }()
+
+                            Text(resolvedMd)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                                .padding(.leading, 8)
+                                .padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contextMenu {
+                                    if hasBodyTr {
+                                        Button {
+                                            showOriginalBody.toggle()
+                                        } label: {
+                                            Label(
+                                                showOriginalBody ? String(localized: "查看译文") : String(localized: "查看原文"),
+                                                systemImage: "character.bubble"
+                                            )
+                                        }
+                                    }
+                                }
+                        }
+                        if let err = detail.errorText?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.red)
+                                    .padding(.top, 1)
+                                Text(err)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.red.opacity(0.9))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                    .padding(.bottom, 4)
+                }
+            } else if let url = openableFileURL {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    openURL(url)
+                } label: {
+                    headerLine
+                }
+                .buttonStyle(.plain)
+            } else {
+                headerLine
+            }
+        }
+        .onAppear {
+            if isExpanded, isParentExpanded, AIAssistManager.shared.isStepDetailTranslateActive,
+               let md = detail.markdown?.trimmingCharacters(in: .whitespacesAndNewlines), !md.isEmpty {
+                translateMarkdownBody(md, force: false)
+            }
+        }
+        .onDisappear {
+            bodyTranslateTask?.cancel()
+            bodyTranslateTask = nil
+            isTranslatingBody = false
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            if expanded, isParentExpanded, AIAssistManager.shared.isStepDetailTranslateActive,
+               let md = detail.markdown?.trimmingCharacters(in: .whitespacesAndNewlines), !md.isEmpty {
+                translateMarkdownBody(md, force: false)
+            } else if !expanded {
+                bodyTranslateTask?.cancel()
+                bodyTranslateTask = nil
+                isTranslatingBody = false
+            }
+        }
+        .onChange(of: isParentExpanded) { _, parentExpanded in
+            if parentExpanded, isExpanded, AIAssistManager.shared.isStepDetailTranslateActive,
+               let md = detail.markdown?.trimmingCharacters(in: .whitespacesAndNewlines), !md.isEmpty {
+                translateMarkdownBody(md, force: false)
+            } else if !parentExpanded {
+                bodyTranslateTask?.cancel()
+                bodyTranslateTask = nil
+                isTranslatingBody = false
+            }
+        }
+        .onChange(of: detail.markdown) { _, newMd in
+            guard isExpanded, isParentExpanded, AIAssistManager.shared.isStepDetailTranslateActive,
+                  let md = newMd?.trimmingCharacters(in: .whitespacesAndNewlines), !md.isEmpty else {
+                return
+            }
+            translateMarkdownBody(md, force: false)
+        }
+        .onChange(of: AIAssistManager.shared.prefs.stepDetailTranslateEnabled) { _, enabled in
+            if enabled, isExpanded, isParentExpanded,
+               let md = detail.markdown?.trimmingCharacters(in: .whitespacesAndNewlines), !md.isEmpty {
+                translateMarkdownBody(md, force: false)
+            } else if !enabled {
+                bodyTranslateTask?.cancel()
+                bodyTranslateTask = nil
+                isTranslatingBody = false
+            }
+        }
+    }
+
+    private func markdownParagraphs(_ md: String) -> [String] {
+        md.components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func translateMarkdownBody(_ md: String, force: Bool) {
+        let assist = AIAssistManager.shared
+        guard assist.isStepDetailTranslateActive else { return }
+        let parts = markdownParagraphs(md)
+        let uncached = parts.filter { p in
+            AIAssistManager.needsStepDetailTranslation(p)
+                && translatedBodyByParagraph[p] == nil
+                && assist.cachedStepDetailTranslation(kind: "tool_body", text: p) == nil
+        }
+        guard !uncached.isEmpty else { return }
+
+        bodyTranslateTask?.cancel()
+        isTranslatingBody = true
+        bodyTranslateTask = Task { @MainActor in
+            let items = uncached.enumerated().map { idx, p in
+                (id: "md_\(idx)", kind: "tool_body", text: p)
+            }
+            let res = await assist.translateStepDetailsOnDemand(items: items, force: force)
+            guard !Task.isCancelled else { return }
+            isTranslatingBody = false
+            if !res.isEmpty {
+                showOriginalBody = false
+                for (idx, p) in uncached.enumerated() {
+                    if let tr = res["md_\(idx)"] {
+                        translatedBodyByParagraph[p] = tr
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var headerLine: some View {
+        let n = norm
+        let prefixLabel = DesktopToolSummaryFormatter.localizedPrefix(n.prefix)
+
+        HStack(spacing: 5) {
+            if !prefixLabel.isEmpty {
+                Text(prefixLabel)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(.secondary)
+                    .fixedSize()
+            }
+
+            if let fileName = n.fileName, !fileName.isEmpty {
+                HStack(spacing: 3.5) {
+                    Image(systemName: n.kind == "list" ? "folder" : "doc.text")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundColor(.secondary.opacity(0.85))
+                    Text(fileName + DesktopToolSummaryFormatter.lineRangeSuffix(start: n.startLine, end: n.endLine))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                if detail.hasDiffStats == true || (detail.additions ?? 0) > 0 || (detail.deletions ?? 0) > 0 {
+                    HStack(spacing: 3) {
+                        Text("+\(detail.additions ?? 0)")
+                            .foregroundColor(Color(red: 0.16, green: 0.72, blue: 0.36))
+                        Text("-\(detail.deletions ?? 0)")
+                            .foregroundColor(Color(red: 0.90, green: 0.28, blue: 0.28))
+                    }
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .fixedSize()
+                }
+            } else if !n.title.isEmpty {
+                Text(translatedHeaderTitle ?? n.title)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else if let cmd = n.command, !cmd.isEmpty {
+                Text(cmd)
+                    .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else if prefixLabel.isEmpty {
+                Text(ToolLocalization.localizedName(for: detail.name))
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            if let results = detail.numResults, results > 0, n.kind == "search" {
+                Text(DesktopToolSummaryFormatter.resultsBadge(results))
+                    .font(.system(size: 10.5, weight: .regular))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(Capsule())
+                    .fixedSize()
+            }
+
+            if isError {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+            }
+
+            if isExpandable {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(.secondary.opacity(0.65))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+            }
+
+            Spacer(minLength: 0)
+        }
+        .pulsingOpacity(isActive: isRunning, minOpacity: 0.55, period: 2.4)
+        .padding(.vertical, 4)
+        .padding(.horizontal, 4)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Expandable Terminal Output Card (Matches Desktop `T7c`)
+
+private struct DesktopTerminalCardView: View {
+    let command: String
+    let cwd: String?
+    let output: String?
+    let numLinesAbove: Int
+    let exitCode: Int?
+    @State private var copied: Bool = false
+
+    private var hasOutput: Bool {
+        !(output?.isEmpty ?? true) || numLinesAbove > 0
+    }
+
+    private var isNonZeroExit: Bool {
+        if let ec = exitCode, ec != 0 { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !command.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Group {
+                        if let dir = cwd, !dir.isEmpty {
+                            Text("\(dir) $")
+                        } else {
+                            Text("$")
+                        }
+                    }
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .fixedSize()
+
+                    Text(command)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            UIPasteboard.general.string = command
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copied = false
+                            }
+                        } label: {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(copied ? .green : .secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if isNonZeroExit {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundColor(.red)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+            }
+
+            if hasOutput {
+                if !command.isEmpty {
+                    Divider().opacity(0.6)
+                }
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if numLinesAbove > 0 {
+                            Text(DesktopToolSummaryFormatter.hiddenLinesText(numLinesAbove))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        if let out = output, !out.isEmpty {
+                            Text(out)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.primary.opacity(0.85))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 200)
+            }
+        }
+        .background(Color(uiColor: .secondarySystemBackground).opacity(0.75))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8)
+        )
+    }
+}
+
+// MARK: - Completed Tool Group Accordion (Desktop-Aligned Borderless Header)
+
+extension MessageBubbleView {
+    struct NoTapAnimationButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+        }
+    }
+
+    public struct ToolBatchAccordionView: View {
+        public let count: Int
+        public let tools: [String]
+        public let thinking: String?
+        public let thinkingDuration: String?
+        public let thinkingBlocks: [ThinkingBlockItem]?
+        public let toolDetails: [ToolDetailItem]?
+        @State private var isExpanded: Bool = false
+
+        public init(
+            count: Int,
+            tools: [String],
+            thinking: String? = nil,
+            thinkingDuration: String? = nil,
+            thinkingBlocks: [ThinkingBlockItem]? = nil,
+            toolDetails: [ToolDetailItem]? = nil
+        ) {
+            self.count = count
+            self.tools = tools
+            self.thinking = thinking
+            self.thinkingDuration = thinkingDuration
+            self.thinkingBlocks = thinkingBlocks
+            self.toolDetails = toolDetails
+        }
+
+        private var resolvedTools: [String] {
+            if !tools.isEmpty {
+                return tools
+            }
+            let actualCount = max(count, 0)
+            return actualCount > 0 ? (0..<actualCount).map { _ in "tool_call" } : []
+        }
+
+        private var summaryText: String {
+            DesktopToolSummaryFormatter.completedSummary(
+                count: count,
+                tools: tools,
+                toolDetails: toolDetails,
+                thinking: thinking,
+                thinkingDuration: thinkingDuration,
+                thinkingBlocks: thinkingBlocks
+            )
+        }
+
+        public var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                Button(action: {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 1.0)) {
+                        isExpanded.toggle()
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Text(summaryText)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary.opacity(0.65))
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(NoTapAnimationButtonStyle())
+                .zIndex(2)
+
+                AccordionRevealContainer(isExpanded: isExpanded, topSpacing: 4) {
+                    DesktopToolTimelineListView(
+                        thinking: thinking,
+                        thinkingDuration: thinkingDuration,
+                        thinkingBlocks: thinkingBlocks,
+                        toolDetails: toolDetails,
+                        fallbackTools: resolvedTools,
+                        isParentExpanded: isExpanded
+                    )
+                }
+                .zIndex(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+}

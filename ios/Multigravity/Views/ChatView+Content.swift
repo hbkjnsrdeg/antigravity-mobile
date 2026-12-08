@@ -1,0 +1,1753 @@
+import SwiftUI
+import PhotosUI
+import AVFoundation
+
+extension ChatView {
+    @ViewBuilder
+    var contentArea: some View {
+        VStack(spacing: 0) {
+            if let trust = viewModel.trustStatus, !trust.isProjectTrusted {
+                WorkspaceTrustBanner(
+                    status: trust,
+                    isUpdating: viewModel.isUpdatingTrust,
+                    onTrust: {
+                        Task { await viewModel.trustCurrentProject() }
+                    }
+                )
+                .zIndex(1)
+            }
+            Group {
+                if viewModel.isLoading && viewModel.messages.isEmpty && !viewModel.isNewConversation {
+                    loadingStateView
+                } else if let err = viewModel.errorMessage, viewModel.messages.isEmpty && !viewModel.isNewConversation {
+                    errorStateView(err: err)
+                } else {
+                GeometryReader { geometry in
+                    ScrollViewReader { proxy in
+                        ZStack(alignment: .bottomTrailing) {
+                            messagesScrollView(proxy: proxy, viewportWidth: geometry.size.width, viewportHeight: geometry.size.height)
+                                .opacity(jumpTransitionDimmed ? 0.35 : 1.0)
+                                .animation(.easeOut(duration: 0.2), value: jumpTransitionDimmed)
+
+                            if let jumpIdx = jumpingToTurnIndex {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .scaleEffect(0.85)
+                                    Text("第 \(jumpIdx) 轮")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                                .allowsHitTesting(false)
+                            }
+                            
+                            // 浮动跳跃双钮导航条 (Prompt Jump Stepper)
+                            ChatStepperOverlayView(
+                                scrollHUD: scrollHUD,
+                                totalTurns: viewModel.turns.count,
+                                onJumpPrevious: {
+                                    wakeStepper()
+                                    jumpToPreviousTurn()
+                                },
+                                onJumpNextOrBottom: {
+                                    jumpToNextTurnOrBottom()
+                                },
+                                onForceJumpBottom: {
+                                    forceJumpToBottom()
+                                }
+                            )
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 12)
+                        }
+                        .onAppear {
+                            currentViewportHeight = geometry.size.height
+                        }
+                        .onChange(of: geometry.size.height) { oldHeight, newHeight in
+                            currentViewportHeight = newHeight
+                            guard abs(newHeight - oldHeight) > 0.5 else { return }
+                            if !hasInitiallyAligned {
+                                commitEntryAlignmentIfNeeded(proxy: proxy)
+                                return
+                            }
+                            // 底层 UIScrollView 已挂接时，视口高度变化（键盘、多行输入、浮卡伸缩）统一由
+                            // ChatScrollBottomPinner.boundsObservation 独家控制，此处仅作未挂接时的兜底。
+                            guard scrollHUD.underlyingScrollView == nil else { return }
+                            if !scrollHUD.isUserDragging && (scrollHUD.isAutoFollowing || scrollHUD.isKeyboardPinningBottom) {
+                                scrollToBottom(proxy: proxy, animated: !scrollHUD.isSettlingInitialEntry)
+                            }
+                        }
+                        .onChange(of: geometry.size.width) { oldWidth, newWidth in
+                            // When folding/unfolding iPhone Duo or toggling the split sidebar,
+                            // message bubbles re-wrap; keep the latest message anchored at bottom.
+                            if abs(newWidth - oldWidth) > 1,
+                               hasInitiallyAligned,
+                               scrollHUD.isNearBottom,
+                               scrollHUD.isAutoFollowing {
+                                DispatchQueue.main.async {
+                                    scrollToBottom(proxy: proxy, animated: false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+        // 会话切换、Agent 运行状态翻转（跑完了）、提交/改动面板关闭后重新探测 Commit / Changes 是否该显示
+        .task(id: "\(viewModel.cascadeId)|\(viewModel.isRunning)|\(viewModel.gitSheet == nil)") {
+            if viewModel.isDraftConversation {
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            await viewModel.refreshActionAvailability()
+        }
+        .sheet(isPresented: $showErrorTroubleshootSheet) {
+            if let err = viewModel.errorMessage {
+                ErrorTroubleshootSheet(
+                    rawError: err,
+                    onRetry: {
+                        viewModel.errorMessage = nil
+                        Task { await viewModel.loadMessages() }
+                    },
+                    onStartNewSession: {
+                        viewModel.errorMessage = nil
+                        NotificationCenter.default.post(
+                            name: .startNewSessionForWorkspace,
+                            object: viewModel.workspaceName
+                        )
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: $viewModel.showConfirmUndoSheet, onDismiss: {
+            viewModel.cancelUndoSheet()
+        }) {
+            ConfirmUndoSheet(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: Binding(
+            get: { viewModel.changesSheet != nil },
+            set: { if !$0 { viewModel.closeChangesSheet() } }
+        )) {
+            CascadeChangesSheet(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: Binding(
+            get: { viewModel.gitSheet != nil },
+            set: { if !$0 { viewModel.closeGitSheet() } }
+        )) {
+            GitCommitSheet(viewModel: viewModel) {
+                viewModel.closeGitSheet()
+                insertCommitAndPush()
+            }
+        }
+        .sheet(item: $viewModel.exportedMarkdownFile) { file in
+            ShareSheetView(activityItems: [file.url])
+                .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $selectedSubagentDetail) { sa in
+            SubagentDetailSheet(
+                subagent: sa,
+                onStopSubagent: { item in
+                    await viewModel.stopSubagent(item)
+                },
+                onAskBtw: { quote in
+                    btwSheetPresentation = BtwSheetPresentation(anchorStepIndex: nil, anchorPreview: quote)
+                }
+            )
+        }
+        .sheet(isPresented: $showWorkflowTemplateSheet, onDismiss: {
+            workflowSheetStartInEditMode = false
+        }) {
+            WorkflowTemplateSheet(initialEditing: workflowSheetStartInEditMode) { templatePrompt in
+                viewModel.applyWorkflowTemplate(templatePrompt)
+                isInputFocused = true
+            }
+        }
+        .sheet(isPresented: $showDraftWorkspaceSwitcher) {
+            NewConversationSheet(onSelectProject: { project in
+                viewModel.switchDraftProject(project)
+                showDraftWorkspaceSwitcher = false
+            })
+            .presentationDragIndicator(.visible)
+        }
+    }
+    
+    @ViewBuilder
+    var loadingStateView: some View {
+        VStack(spacing: 14) {
+            ProgressView()
+                .scaleEffect(1.2)
+            Text("正在同步会话历史与步骤...")
+                .font(.system(size: 13.5))
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    
+    @ViewBuilder
+    func errorStateView(err: String) -> some View {
+        ErrorDiagnosticStateView(
+            rawError: err,
+            actionContext: "loadMessages",
+            onRetry: {
+                Task { await viewModel.loadMessages() }
+            },
+            onStartNewSession: {
+                NotificationCenter.default.post(
+                    name: .startNewSessionForWorkspace,
+                    object: viewModel.workspaceName
+                )
+            }
+        )
+    }
+    
+    func messagesScrollView(proxy: ScrollViewProxy, viewportWidth: CGFloat, viewportHeight: CGFloat) -> some View {
+        let step1 = messagesScrollCore(proxy: proxy, viewportWidth: viewportWidth, viewportHeight: viewportHeight)
+        let step2 = applyScrollGesturesAndLifecycle(step1, proxy: proxy)
+        let step3 = applyScrollLoadingAndTriggerHandlers(step2, proxy: proxy)
+        return applyScrollMessageAndFocusHandlers(step3, proxy: proxy)
+    }
+
+    private func messagesScrollCore(proxy: ScrollViewProxy, viewportWidth: CGFloat, viewportHeight: CGFloat) -> some View {
+        let resolvedListWidth = horizontalSizeClass == .regular ? min(viewportWidth, chatReadableMaxWidth) : viewportWidth
+        let agentMarkdownWidth = max(resolvedListWidth - 88, 200)
+        return ScrollView(.vertical, showsIndicators: true) {
+            messagesList(proxy: proxy, viewportHeight: viewportHeight)
+                .environment(\.markdownAvailableWidth, agentMarkdownWidth)
+                .frame(width: resolvedListWidth)
+                .frame(maxWidth: .infinity)
+                .coordinateSpace(name: "ChatScrollContentSpace")
+                .background(
+                    ChatScrollBottomPinner(
+                        scrollHUD: scrollHUD,
+                        canPin: hasInitiallyAligned && !preserveScrollOnReturn,
+                        preserveScrollOnReturn: preserveScrollOnReturn,
+                        isKeyboardActive: isInputFocused || isDockedKeyboardVisible,
+                        hasScrollableContent: !viewModel.messages.isEmpty || shouldShowThinkingBubble,
+                        useLazyStack: useLazyMessagesStack,
+                        lastMessageId: viewModel.messages.last?.id,
+                        onAttachScrollView: {
+                            ensureFreshVisitPrepared()
+                        },
+                        onUserTouchScrollBegan: {
+                            if activeTurnJumpTask != nil || jumpTransitionDimmed || jumpingToTurnIndex != nil {
+                                activeTurnJumpTask?.cancel()
+                                activeTurnJumpTask = nil
+                                jumpTransitionDimmed = false
+                                jumpingToTurnIndex = nil
+                            }
+                            if !hasInitiallyAligned && !viewModel.messages.isEmpty {
+                                hasInitiallyAligned = true
+                            }
+                        },
+                        onUserInterruptFollow: {
+                            if activeTurnJumpTask != nil || jumpTransitionDimmed || jumpingToTurnIndex != nil {
+                                activeTurnJumpTask?.cancel()
+                                activeTurnJumpTask = nil
+                                jumpTransitionDimmed = false
+                                jumpingToTurnIndex = nil
+                            }
+                            if !hasInitiallyAligned && !viewModel.messages.isEmpty {
+                                hasInitiallyAligned = true
+                            }
+                            // 仅当真实距底已超过 72pt 时才视为脱离底部并唤醒跳轮/回底按钮，
+                            // 避免身处底部时轻微触摸抖动或回弹误弹出回底按钮。
+                            if liveDistanceFromBottom() >= 72 {
+                                if scrollHUD.isNearBottom {
+                                    scrollHUD.isNearBottom = false
+                                }
+                                wakeStepper()
+                            } else {
+                                if !scrollHUD.isNearBottom {
+                                    scrollHUD.isNearBottom = true
+                                }
+                                hideStepperImmediately()
+                            }
+                        },
+                        onNeedLazyBottomSync: {
+                            scrollToBottom(proxy: proxy, animated: !scrollHUD.isSettlingInitialEntry)
+                        }
+                    )
+                )
+        }
+        // 进场目标为「最底边」或「最新一轮未读 Agent 回复开头（位于列表尾部）」时，首帧默认从底部挂载；
+        // 仅当存在历史书签且无新未读时，取消底部初始锚点交由单一控制器直达书签。
+        .defaultScrollAnchor((entryBookmark == nil || entryIsUnread) ? .bottom : nil, for: .initialOffset)
+        .defaultScrollAnchor(.top, for: .alignment)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: viewModel.turns.count) { _, _ in
+            updateCurrentVisibleTurn(viewportHeight: viewportHeight)
+        }
+    }
+
+    private func applyScrollGesturesAndLifecycle<Content: View>(_ content: Content, proxy: ScrollViewProxy) -> some View {
+        content
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .background(Color(uiColor: .systemBackground))
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    let showingLaunchpad = viewModel.messages.isEmpty
+                        && AppSettings.shared.shouldShowNewChatLaunchpad
+                        && viewModel.branchOrigin == nil
+                    if isInputFocused && !showingLaunchpad {
+                        isInputFocused = false
+                    }
+                }
+            )
+            .onScrollPhaseChange { _, newPhase in
+                switch newPhase {
+                case .interacting:
+                    scrollHUD.bottomPinner?.stopAllAnimations()
+                    scrollHUD.markUserManualControl()
+                    scrollHUD.isUserDragging = true
+                    scrollHUD.isScrollMoving = true
+                    if activeTurnJumpTask != nil || jumpTransitionDimmed || jumpingToTurnIndex != nil {
+                        activeTurnJumpTask?.cancel()
+                        activeTurnJumpTask = nil
+                        jumpTransitionDimmed = false
+                        jumpingToTurnIndex = nil
+                    }
+                    if !hasInitiallyAligned && !viewModel.messages.isEmpty {
+                        hasInitiallyAligned = true
+                    }
+                    if scrollHUD.lockedTurnIndex != nil {
+                        scrollHUD.lockedTurnIndex = nil
+                    }
+                case .tracking:
+                    scrollHUD.bottomPinner?.stopAllAnimations()
+                    scrollHUD.isUserDragging = true
+                    scrollHUD.cancelScrollHealAndJumpTasks()
+                case .decelerating, .animating:
+                    scrollHUD.isUserDragging = false
+                    scrollHUD.isScrollMoving = true
+                case .idle:
+                    scrollHUD.isUserDragging = false
+                    scrollHUD.isScrollMoving = false
+                    let settledDist = liveDistanceFromBottom()
+                    let isContentFittingIdle = isScrollContentFitting()
+                    let isLastRowReadyIdle = scrollHUD.isBottomAnchorMaterialized
+                        || scrollHUD.isLastRowMaterialized(
+                            lastMessageId: viewModel.messages.last?.id,
+                            useLazyStack: useLazyMessagesStack
+                        )
+                    // 严禁在此处仅因 settledDist > 48 就伪造“用户手动打断”：
+                    // 若仍处于自动跟底态且未被用户触屏，任何偏离都只能是异步排版/LazyVStack/网络刷新导致，绝不应写成幽灵书签。
+                    if settledDist <= 64 && (isContentFittingIdle || isLastRowReadyIdle) {
+                        if scrollHUD.entryPhase != .anchoringTarget
+                            && (isContentFittingIdle
+                                || (scrollHUD.hasUserManuallyScrolledThisVisit
+                                    && (settledDist <= 4 || (settledDist <= 24 && scrollHUD.wasScrollingDownward)))) {
+                            scrollHUD.enterFollowingBottom()
+                            ChatScrollBookmarkStore.shared.clear(for: viewModel.cascadeId)
+                        }
+                        if !scrollHUD.isNearBottom {
+                            scrollHUD.isNearBottom = true
+                        }
+                        hideStepperImmediately()
+                    }
+                    updateCurrentVisibleTurn(viewportHeight: currentViewportHeight)
+                    // 滚动停稳时实时同步阅读位置书签（仅在真实用户手动打断态下生效）
+                    if hasInitiallyAligned && !preserveScrollOnReturn && scrollHUD.entryPhase == .settled {
+                        captureLiveBookmarkIfNeeded()
+                    }
+                    scheduleMidScrollBlankHealIfNeeded(proxy: proxy, viewportHeight: currentViewportHeight)
+                    if scrollHUD.isAutoFollowing, scrollHUD.lastQuantizedDistanceFromBottom < -64 {
+                        scheduleOvershootHeal(overshoot: -scrollHUD.lastQuantizedDistanceFromBottom, proxy: proxy)
+                    }
+                @unknown default:
+                    scrollHUD.isUserDragging = false
+                    scrollHUD.isScrollMoving = newPhase.isScrolling
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            // 直接基于 ScrollView 几何状态计算距底距离与越界，避免 LazyVStack 中 BOTTOM_ANCHOR 离屏卸载后失灵
+            .mgyOnScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
+                let vh = geo.containerSize.height
+                let ch = geo.contentSize.height
+                let offsetY = geo.contentOffset.y
+                let topInset = geo.contentInsets.top
+                let bottomInset = geo.contentInsets.bottom
+                let minOffsetY = -topInset
+                let maxOffsetY = max(minOffsetY, ch - vh + bottomInset)
+                let dist: CGFloat = (maxOffsetY <= minOffsetY + 1) ? 0 : (maxOffsetY - offsetY)
+                let qDist = (dist / 8).rounded() * 8
+                let qOffsetY = (offsetY / 8).rounded() * 8
+                let overshoot: CGFloat = (maxOffsetY > minOffsetY + 1) ? max(0, -dist) : 0
+                let qOvershoot: CGFloat = overshoot > 64 ? (overshoot / 16).rounded() * 16 : 0
+                return ChatScrollMetrics(
+                    quantizedDistanceFromBottom: qDist,
+                    quantizedOffsetY: qOffsetY,
+                    viewportHeight: vh.rounded(),
+                    contentHeight: ch.rounded(),
+                    overshoot: qOvershoot
+                )
+            } action: { _, metrics in
+                if metrics.contentHeight > 0 && abs(scrollHUD.messagesContentHeight - metrics.contentHeight) > 1 {
+                    scrollHUD.messagesContentHeight = metrics.contentHeight
+                }
+                let prevOffsetY = scrollHUD.lastQuantizedOffsetY
+                let prevContentH = scrollHUD.lastKnownContentHeight
+                if prevOffsetY >= 0 && !scrollHUD.isRecentlyProgrammaticScrolling {
+                    let offsetDelta = metrics.quantizedOffsetY - prevOffsetY
+                    let isUserDrivenMotion = scrollHUD.isUserDragging
+                        || (scrollHUD.isScrollMoving && scrollHUD.hasUserManuallyScrolledThisVisit)
+                    // 仅识别真实状态栏点击回顶（内容总高未变，偏移从深处直接回到顶边）
+                    let isStatusBarScrollToTop = scrollHUD.entryPhase == .settled
+                        && metrics.quantizedOffsetY <= 8
+                        && prevOffsetY > 120
+                        && prevContentH > 0
+                        && abs(metrics.contentHeight - prevContentH) < 2
+                    if isStatusBarScrollToTop && metrics.quantizedDistanceFromBottom > 48 {
+                        let wasFollowing = scrollHUD.isAutoFollowing
+                        scrollHUD.enterUserBrowsing()
+                        if wasFollowing {
+                            wakeStepper()
+                        }
+                    } else if abs(offsetDelta) >= 8 && abs(offsetDelta) < 1200 {
+                        // 排除滑到底端时的橡皮筋过冲回弹（dist 从负值弹回 0）：
+                        // 回弹瞬间 offsetDelta < 0 且仍处于 .decelerating，若不排除会误把 hasUserInteracted 锁死为 true。
+                        let isBottomOverscrollBounceBack = scrollHUD.lastQuantizedDistanceFromBottom < 0
+                            && metrics.quantizedDistanceFromBottom <= 8
+                        if offsetDelta < 0
+                            && isUserDrivenMotion
+                            && metrics.quantizedDistanceFromBottom > 0
+                            && !isBottomOverscrollBounceBack {
+                            let wasFollowing = scrollHUD.isAutoFollowing
+                            scrollHUD.enterUserBrowsing()
+                            if wasFollowing && metrics.quantizedDistanceFromBottom >= 72 {
+                                wakeStepper()
+                            }
+                        } else if offsetDelta > 0 && isUserDrivenMotion {
+                            scrollHUD.wasScrollingDownward = true
+                        }
+                    }
+                }
+                scrollHUD.lastQuantizedOffsetY = metrics.quantizedOffsetY
+                scrollHUD.lastQuantizedDistanceFromBottom = metrics.quantizedDistanceFromBottom
+                if metrics.contentHeight > 0 {
+                    scrollHUD.lastKnownContentHeight = metrics.contentHeight
+                }
+
+                scheduleOvershootHeal(overshoot: metrics.overshoot, proxy: proxy)
+                guard metrics.viewportHeight > 0, metrics.contentHeight > 0 else { return }
+                let effectiveVH = currentViewportHeight > 0 ? currentViewportHeight : metrics.viewportHeight
+                let anchorMaxY = effectiveVH + metrics.quantizedDistanceFromBottom
+                let isContentFitting = metrics.contentHeight <= effectiveVH
+                // 必须确认最后一行或底部锚点已实际挂载，排除 LazyVStack 卸载超长行引起的负值假贴底；
+                // 同时纳入 BOTTOM_ANCHOR 挂载态，避免末尾为合并子代理卡片或思考气泡时误判未贴底。
+                let isLastRowReady = scrollHUD.isBottomAnchorMaterialized
+                    || scrollHUD.isLastRowMaterialized(
+                        lastMessageId: viewModel.messages.last?.id,
+                        useLazyStack: useLazyMessagesStack
+                    )
+                let isAtTrueBottom = isContentFitting || (
+                    isLastRowReady
+                    && metrics.quantizedDistanceFromBottom >= -32
+                    && metrics.quantizedDistanceFromBottom <= 24
+                )
+                // 视觉「已在底部」阈值（<= 64pt，含底端橡皮筋回弹负值）：
+                // 无论是否曾中断自动跟底，只要处于最底部区间就绝不显示回底按钮
+                let isVisuallyAtBottom = isContentFitting || (
+                    isLastRowReady
+                    && metrics.quantizedDistanceFromBottom <= 64
+                )
+                // 仅当用户主动手动向下滑回真正最底端（<= 24pt）时，才恢复自动跟底；绝不在上滑/停驻时误重置
+                if isAtTrueBottom
+                    && !isContentFitting
+                    && scrollHUD.hasUserInteracted
+                    && scrollHUD.hasUserManuallyScrolledThisVisit
+                    && scrollHUD.wasScrollingDownward
+                    && !scrollHUD.isRecentlyProgrammaticScrolling
+                    && (scrollHUD.isUserDragging || scrollHUD.isScrollMoving) {
+                    scrollHUD.enterFollowingBottom()
+                    ChatScrollBookmarkStore.shared.clear(for: viewModel.cascadeId)
+                }
+                let suppressNearBottomDropForKeyboard = scrollHUD.isKeyboardPinningBottom
+                    && !scrollHUD.isUserDragging
+                    && !isVisuallyAtBottom
+                let didNearBottomChange = !suppressNearBottomDropForKeyboard && isVisuallyAtBottom != scrollHUD.isNearBottom
+                if didNearBottomChange {
+                    scrollHUD.isNearBottom = isVisuallyAtBottom
+                }
+                if didNearBottomChange || abs(metrics.quantizedOffsetY - scrollHUD.lastTurnCheckOffsetY) >= 32 {
+                    scrollHUD.lastTurnCheckOffsetY = metrics.quantizedOffsetY
+                    updateCurrentVisibleTurn(viewportHeight: effectiveVH)
+                }
+                if scrollHUD.midScrollBlankHealTask != nil
+                    && (scrollHUD.isAutoFollowing ? isLastRowReady : !scrollHUD.materializedMessageIds.isEmpty) {
+                    scrollHUD.midScrollBlankHealTask?.cancel()
+                    scrollHUD.midScrollBlankHealTask = nil
+                }
+                handleStepperScrollProgress(anchorMaxY: anchorMaxY, isNear: suppressNearBottomDropForKeyboard ? true : isVisuallyAtBottom)
+            }
+            .refreshable {
+                await viewModel.loadMessages()
+            }
+            .onAppear {
+                ensureFreshVisitPrepared()
+                if !viewModel.messages.isEmpty {
+                    commitEntryAlignmentIfNeeded(proxy: proxy)
+                }
+            }
+    }
+
+    private func applyScrollLoadingAndTriggerHandlers<Content: View>(_ content: Content, proxy: ScrollViewProxy) -> some View {
+        content
+            .onChange(of: initialLoadCompletedTick) { _, _ in
+                guard !viewModel.messages.isEmpty else { return }
+                if !hasInitiallyAligned && !useLazyMessagesStack && ChatView.shouldUseLazyStack(for: viewModel.messages) {
+                    useLazyMessagesStack = true
+                    DispatchQueue.main.async {
+                        commitEntryAlignmentIfNeeded(proxy: proxy, isPostNetworkRefresh: true)
+                    }
+                } else {
+                    commitEntryAlignmentIfNeeded(proxy: proxy, isPostNetworkRefresh: true)
+                }
+            }
+            .onChange(of: viewModel.isLoading) { _, loading in
+                if !loading {
+                    if !hasInitiallyAligned && !useLazyMessagesStack && ChatView.shouldUseLazyStack(for: viewModel.messages) {
+                        useLazyMessagesStack = true
+                        DispatchQueue.main.async {
+                            commitEntryAlignmentIfNeeded(proxy: proxy)
+                        }
+                    } else if !viewModel.messages.isEmpty {
+                        commitEntryAlignmentIfNeeded(proxy: proxy)
+                    }
+                    if canScheduleAutoFocus {
+                        scheduleAutoFocus(delay: 0.2)
+                    }
+                }
+            }
+            .onChange(of: viewModel.isLoadingOlder) { _, loadingOlder in
+                if !loadingOlder && !useLazyMessagesStack && !viewModel.isActivelyRunning && ChatView.shouldUseLazyStack(for: viewModel.messages) {
+                    useLazyMessagesStack = true
+                }
+            }
+            .onChange(of: viewModel.scrollToBottomTrigger) { _, _ in
+                scrollHUD.enterFollowingBottom(clearEntrySettle: true)
+                scrollHUD.lockedTurnIndex = nil
+                ChatScrollBookmarkStore.shared.clear(for: viewModel.cascadeId)
+                if !scrollHUD.isNearBottom {
+                    scrollHUD.isNearBottom = true
+                }
+                hideStepperImmediately()
+                updateCurrentVisibleTurn(viewportHeight: currentViewportHeight)
+                scrollToBottom(proxy: proxy, animated: true)
+            }
+    }
+
+    private func applyScrollMessageAndFocusHandlers<Content: View>(_ content: Content, proxy: ScrollViewProxy) -> some View {
+        content
+            .onChange(of: viewModel.messages.last?.id) { _, lastId in
+                guard lastId != nil else { return }
+                if !hasInitiallyAligned {
+                    if !useLazyMessagesStack && ChatView.shouldUseLazyStack(for: viewModel.messages) {
+                        useLazyMessagesStack = true
+                        DispatchQueue.main.async {
+                            commitEntryAlignmentIfNeeded(proxy: proxy)
+                        }
+                        return
+                    }
+                    commitEntryAlignmentIfNeeded(proxy: proxy)
+                    return
+                }
+                guard scrollHUD.isAutoFollowing else { return }
+                // 入口稳定期内由 ChatScrollBottomPinner.contentSizeObservation 同帧原子锁底；
+                // 正常会话中新消息到达时，VStack 由唯一控制器 smooth 追底，LazyVStack 仅在未挂载时补锚点。
+                if scrollHUD.isSettlingInitialEntry {
+                    if useLazyMessagesStack {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                    return
+                }
+                if !useLazyMessagesStack, let pinner = scrollHUD.bottomPinner {
+                    DispatchQueue.main.async {
+                        pinner.nudgeToBottomSmoothly()
+                    }
+                } else {
+                    let isStreamingAgent = viewModel.messages.last?.isAgent == true && viewModel.isActivelyRunning
+                    scrollToBottom(proxy: proxy, animated: !isStreamingAgent)
+                }
+            }
+            .onChange(of: isInputFocused) { _, focused in
+                if focused {
+                    initialKeyboardLatch = false
+                    hideStepperImmediately()
+                    armKeyboardBottomPinIfNearBottom(proxy: proxy, settleDelay: 0.35)
+                } else {
+                    scrollHUD.cancelKeyboardBottomPin()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notif in
+                handleKeyboardWillChangeFrame(notif, proxy: proxy)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                handleKeyboardDidShow(proxy: proxy)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                scrollHUD.lastKeyboardOverlapHeight = 0
+                scrollHUD.cancelKeyboardBottomPin()
+            }
+            .onChange(of: viewModel.focusInputTrigger) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    isInputFocused = true
+                }
+            }
+            .onChange(of: targetScrollTurnId) { _, targetId in
+                guard let targetId = targetId else { return }
+                scrollHUD.cancelScrollHealAndJumpTasks()
+                if targetId == "BOTTOM_ANCHOR" {
+                    scrollHUD.hasUserManuallyScrolledThisVisit = true
+                    scrollHUD.enterFollowingBottom(clearEntrySettle: true)
+                    scrollHUD.isNearBottom = true
+                    scrollHUD.markProgrammaticScroll()
+                    scrollHUD.lastKnownVisibleMessageId = viewModel.messages.last?.id
+                    ChatScrollBookmarkStore.shared.clear(for: viewModel.cascadeId)
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                    }
+                    scrollHUD.turnJumpTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 240_000_000)
+                        guard !Task.isCancelled, !scrollHUD.isUserDragging, scrollHUD.isAutoFollowing else { return }
+                        scrollHUD.markProgrammaticScroll()
+                        if useLazyMessagesStack,
+                           let lastId = viewModel.messages.last?.id,
+                           !scrollHUD.isLastRowMaterialized(lastMessageId: lastId, useLazyStack: true) {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                        } else {
+                            scrollHUD.bottomPinner?.nudgeToBottomSmoothly()
+                        }
+                    }
+                } else {
+                    scrollHUD.enterUserBrowsing()
+                    scrollHUD.isNearBottom = false
+                    scrollHUD.lastKnownVisibleMessageId = targetId
+
+                    // 1. 若目标为首条消息或首轮，先对齐顶部锚点唤醒顶部区域渲染
+                    if targetId == viewModel.messages.first?.id || targetId == "TOP_ANCHOR" {
+                        scrollHUD.markProgrammaticScroll()
+                        proxy.scrollTo("TOP_ANCHOR", anchor: .top)
+                    }
+
+                    // 2. 立即跳转至目标消息行
+                    scrollHUD.markProgrammaticScroll()
+                    proxy.scrollTo(targetId, anchor: .top)
+
+                    // 3. 在 Sheet 转场关闭及 Lazy 视图实例化阶段做可取消的多级微调校准（用户一旦触摸拖动立即中止）
+                    scrollHUD.turnJumpTask = Task { @MainActor in
+                        for delayNs: UInt64 in [80_000_000, 140_000_000, 180_000_000] {
+                            try? await Task.sleep(nanoseconds: delayNs)
+                            guard !Task.isCancelled, !scrollHUD.isUserDragging else { return }
+                            scrollHUD.markProgrammaticScroll()
+                            proxy.scrollTo(targetId, anchor: .top)
+                        }
+                    }
+                }
+                highlightedTurnMessageId = targetId
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    targetScrollTurnId = nil
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                    if highlightedTurnMessageId == targetId {
+                        withAnimation(.easeOut(duration: 0.3)) {
+                            highlightedTurnMessageId = nil
+                        }
+                    }
+                }
+            }
+    }
+    
+    var canScheduleAutoFocus: Bool {
+        guard !hasAutoFocused, autoFocusTask == nil, !hasPendingInitialLaunchAction else { return false }
+        return shouldAutoFocus && viewModel.messages.isEmpty
+    }
+    
+    /// 消息极少且内容轻量时用普通 VStack（不挂 scrollTargetLayout，避免流式增长时与底部贴合争抢锚点）；
+    /// 超长会话使用带 `.scrollTargetLayout()` 锚点保护的 LazyVStack，
+    /// 使上方未渲染超长气泡在向上回滚实例化时保持当前阅读行视觉位置稳定不乱跳。
+    /// 通过锁存的 `useLazyMessagesStack` 控制容器身份，绝不在流式输出跨过阈值瞬间切换容器。
+    @ViewBuilder
+    func messagesStack<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        if !useLazyMessagesStack {
+            VStack(spacing: 8) { content() }
+        } else {
+            // 运行流式期间关闭 scrollTargetLayout，避免顶部锚点锁定与平滑跟底争抢方向盘；
+            // 静态超长历史回看时启用锚点保护（不切换容器身份，绝不销毁子树）。
+            LazyVStack(spacing: 8) { content() }
+                .scrollTargetLayout(isEnabled: !viewModel.isActivelyRunning)
+        }
+    }
+
+    @ViewBuilder
+    func messagesList(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
+        let lastId = viewModel.messages.last?.id
+        let isStreamingOrRunning = viewModel.isRunning || viewModel.isAwaitingResponse
+        let activePlanId: String? = {
+            guard isStreamingOrRunning else { return nil }
+            let lastUserIdx = viewModel.messages.lastIndex(where: { $0.isUser }) ?? -1
+            let tailStart = lastUserIdx + 1
+            guard tailStart < viewModel.messages.count else { return nil }
+            for idx in stride(from: viewModel.messages.count - 1, through: tailStart, by: -1) {
+                let m = viewModel.messages[idx]
+                if m.isAgent {
+                    return nil
+                }
+                if m.isStepPlan {
+                    return m.id
+                }
+            }
+            return nil
+        }()
+        let firstUserMessageId: String? = (viewModel.isScheduledTask && !viewModel.hasMore && !viewModel.isSubagentSession)
+            ? viewModel.messages.first(where: { $0.isUser })?.id
+            : nil
+        let canRevert = GatewayCompatStore.shared.isAvailable(GatewayFeature.revert)
+        let canExport = GatewayCompatStore.shared.isAvailable(GatewayFeature.export)
+        let highlightedId = highlightedTurnMessageId
+        let branchOrigin = viewModel.branchOrigin
+        let sideQuestionsMap = sideQuestionsByAnchorMessageId()
+
+        // 按时间顺序连续切分共享前文与旁路分支，避免无 stepIndex 的工具摘要/旧缓存项泄漏到折叠区之外或打乱顺序。
+        let (sharedPrefixMessages, branchOnlyMessages): ([ChatMessage], [ChatMessage]) = {
+            guard let origin = branchOrigin, origin.forkStepIndex >= 0 else {
+                return ([], viewModel.messages)
+            }
+            let branchStepOf: (ChatMessage) -> Int? = { msg in
+                if let si = msg.effectiveStepIndex { return si }
+                if let toolStep = msg.toolDetails?.compactMap(\.stepIndex).max() { return toolStep }
+                if let anchor = msg.stepPlan?.anchorStepIndex { return anchor }
+                return nil
+            }
+            var firstBranchIdx: Int? = nil
+            var lastSharedIdx: Int? = nil
+            for (idx, msg) in viewModel.messages.enumerated() {
+                guard let si = branchStepOf(msg) else { continue }
+                if si > origin.forkStepIndex {
+                    if firstBranchIdx == nil { firstBranchIdx = idx }
+                } else {
+                    lastSharedIdx = idx
+                }
+            }
+            if let split = firstBranchIdx {
+                return (Array(viewModel.messages[..<split]), Array(viewModel.messages[split...]))
+            }
+            if let lastShared = lastSharedIdx {
+                let split = lastShared + 1
+                return (Array(viewModel.messages[..<split]), Array(viewModel.messages[split...]))
+            }
+            return ([], viewModel.messages)
+        }()
+
+        let shouldReserveFloatingHubTopClearance = AppSettings.shared.useFloatingOverviewHub
+            && (!viewModel.runningTasks.isEmpty
+                || viewModel.subagents.contains(where: \.isRunning)
+                || viewModel.isSwarmActive)
+        messagesStack {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: shouldReserveFloatingHubTopClearance ? 40 : 1)
+                .id("TOP_ANCHOR")
+
+            if let origin = branchOrigin {
+                BranchOriginBannerView(
+                    origin: origin,
+                    hiddenCount: sharedPrefixMessages.count,
+                    isExpanded: showSharedBranchContext,
+                    onToggleExpand: {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            showSharedBranchContext.toggle()
+                        }
+                    },
+                    onReturnToParent: {
+                        NotificationCenter.default.post(
+                            name: .openConversationById,
+                            object: origin.parentCascadeId
+                        )
+                    }
+                )
+                .id("BRANCH_ORIGIN_BANNER")
+
+                if showSharedBranchContext {
+                    if viewModel.hasMore && !viewModel.messages.contains(where: { $0.id == "step-0" || $0.effectiveStepIndex == 0 }) {
+                        loadOlderMessagesButton(proxy: proxy)
+                    }
+                    ForEach(sharedPrefixMessages) { message in
+                        messageRow(
+                            message: message,
+                            isLast: false,
+                            isActive: false,
+                            isActivePlan: false,
+                            isHighlighted: highlightedId == message.id,
+                            firstUserMessageId: firstUserMessageId,
+                            canRevert: false,
+                            canExport: canExport,
+                            attachedSideQuestions: [],
+                            canInsertToParent: false,
+                            proxy: proxy
+                        )
+                        .opacity(0.82)
+                    }
+                    BranchForkDividerView {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showSharedBranchContext = false
+                        }
+                    }
+                    .id("BRANCH_FORK_DIVIDER")
+                }
+
+                if branchOnlyMessages.isEmpty && !viewModel.isRunning && !viewModel.isAwaitingResponse {
+                    emptyStateView
+                }
+
+                ForEach(branchOnlyMessages) { message in
+                    messageRow(
+                        message: message,
+                        isLast: message.id == lastId,
+                        isActive: (message.id == lastId) && isStreamingOrRunning,
+                        isActivePlan: message.id == activePlanId,
+                        isHighlighted: highlightedId == message.id,
+                        firstUserMessageId: firstUserMessageId,
+                        canRevert: canRevert,
+                        canExport: canExport,
+                        attachedSideQuestions: sideQuestionsMap[message.id] ?? [],
+                        canInsertToParent: message.isAgent && !origin.parentCascadeId.isEmpty,
+                        proxy: proxy
+                    )
+                }
+            } else {
+                if viewModel.hasMore && !viewModel.messages.contains(where: { $0.id == "step-0" || $0.effectiveStepIndex == 0 }) {
+                    loadOlderMessagesButton(proxy: proxy)
+                }
+                
+                if viewModel.messages.isEmpty {
+                    let showingLaunchpad = AppSettings.shared.shouldShowNewChatLaunchpad && viewModel.branchOrigin == nil
+                    emptyStateView
+                        .frame(
+                            minHeight: max(viewportHeight - 16, 140),
+                            alignment: showingLaunchpad ? .top : .center
+                        )
+                        .background {
+                            if showingLaunchpad {
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if isInputFocused || initialKeyboardLatch {
+                                            autoFocusTask?.cancel()
+                                            hasAutoFocused = true
+                                            initialKeyboardLatch = false
+                                            isInputFocused = false
+                                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                        }
+                                    }
+                            }
+                        }
+                }
+
+                let subagentGrouping = consecutiveSubagentGrouping(in: viewModel.messages)
+                ForEach(viewModel.messages) { message in
+                    if subagentGrouping.absorbedIds.contains(message.id) {
+                        EmptyView()
+                    } else if let groupedSubs = subagentGrouping.groupByHeadId[message.id] {
+                        SubagentGroupInlineCardView(items: groupedSubs)
+                            .padding(.horizontal, 12)
+                            .id(message.id)
+                            .mgyOnGeometryChange(for: RowVerticalSpan.self) { geo in
+                                let f = geo.frame(in: .named("ChatScrollContentSpace"))
+                                return RowVerticalSpan(
+                                    minY: (f.minY * 2).rounded() / 2,
+                                    maxY: (f.maxY * 2).rounded() / 2
+                                )
+                            } action: { span in
+                                recordRowContentSpan(span, for: message.id)
+                            }
+                            .onAppear {
+                                scrollHUD.materializedMessageIds.insert(message.id)
+                            }
+                            .onDisappear {
+                                scrollHUD.materializedMessageIds.remove(message.id)
+                                if useLazyMessagesStack {
+                                    scrollHUD.rowFramesInContent.removeValue(forKey: message.id)
+                                }
+                            }
+                    } else {
+                        messageRow(
+                            message: message,
+                            isLast: message.id == lastId,
+                            isActive: (message.id == lastId) && isStreamingOrRunning,
+                            isActivePlan: message.id == activePlanId,
+                            isHighlighted: highlightedId == message.id,
+                            firstUserMessageId: firstUserMessageId,
+                            canRevert: canRevert,
+                            canExport: canExport,
+                            attachedSideQuestions: sideQuestionsMap[message.id] ?? [],
+                            canInsertToParent: false,
+                            proxy: proxy
+                        )
+                    }
+                }
+            }
+            
+            if shouldShowThinkingBubble {
+                AgentThinkingBubbleView(
+                    focusText: viewModel.activeFocus,
+                    startedAt: viewModel.activeFocusStartedAt
+                )
+                    .id("THINKING_INDICATOR")
+                    .transition(.opacity)
+            }
+            
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 1)
+                .id("BOTTOM_ANCHOR")
+                .onAppear {
+                    scrollHUD.isBottomAnchorMaterialized = true
+                }
+                .onDisappear {
+                    scrollHUD.isBottomAnchorMaterialized = false
+                }
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func consecutiveSubagentGrouping(in messages: [ChatMessage]) -> (groupByHeadId: [String: [SubagentItem]], absorbedIds: Set<String>) {
+        var groupByHeadId: [String: [SubagentItem]] = [:]
+        var absorbedIds: Set<String> = []
+        var i = 0
+        while i < messages.count {
+            if messages[i].sender == .subagent, let firstSub = messages[i].subagent {
+                var runSubs: [SubagentItem] = [firstSub]
+                var j = i + 1
+                while j < messages.count, messages[j].sender == .subagent, let nextSub = messages[j].subagent {
+                    runSubs.append(nextSub)
+                    j += 1
+                }
+                if runSubs.count >= 2 {
+                    groupByHeadId[messages[i].id] = runSubs
+                    for k in (i + 1)..<j {
+                        absorbedIds.insert(messages[k].id)
+                    }
+                }
+                i = j
+            } else {
+                i += 1
+            }
+        }
+        return (groupByHeadId, absorbedIds)
+    }
+
+    private func sideQuestionsByAnchorMessageId() -> [String: [SideQuestionCardItem]] {
+        guard !viewModel.sideQuestions.isEmpty, !viewModel.messages.isEmpty else { return [:] }
+        let loadedIds = Set(viewModel.messages.map(\.id))
+        let firstLoadedStep = viewModel.messages.compactMap(\.effectiveStepIndex).min() ?? 0
+        var map: [String: [SideQuestionCardItem]] = [:]
+
+        for item in viewModel.sideQuestions {
+            if let anchorId = item.anchorMessageId, !anchorId.isEmpty, loadedIds.contains(anchorId) {
+                map[anchorId, default: []].append(item)
+                continue
+            }
+            if let forkStep = item.forkStepIndex, forkStep >= firstLoadedStep {
+                if let match = viewModel.messages.last(where: { msg in
+                    guard let si = msg.effectiveStepIndex else { return false }
+                    return si <= forkStep && (msg.isAgent || msg.isUser)
+                }) ?? viewModel.messages.last(where: { ($0.effectiveStepIndex ?? Int.max) <= forkStep }) {
+                    map[match.id, default: []].append(item)
+                    continue
+                }
+            }
+            if item.forkStepIndex == nil, let lastId = viewModel.messages.last?.id {
+                map[lastId, default: []].append(item)
+            }
+        }
+        return map
+    }
+    
+    var shouldShowThinkingBubble: Bool {
+        (viewModel.isAwaitingResponse || viewModel.isRunning) && (viewModel.messages.last?.isToolBatch != true)
+    }
+    
+    @ViewBuilder
+    func messageRow(
+        message: ChatMessage,
+        isLast: Bool,
+        isActive: Bool,
+        isActivePlan: Bool,
+        isHighlighted: Bool,
+        firstUserMessageId: String?,
+        canRevert: Bool,
+        canExport: Bool,
+        attachedSideQuestions: [SideQuestionCardItem],
+        canInsertToParent: Bool,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        EquatableMessageRow(
+            message: message,
+            isActive: isActive,
+            isActivePlan: isActivePlan,
+            isScheduledTaskPrompt: viewModel.isScheduledTaskPromptMessage(message, firstUserMessageId: firstUserMessageId),
+            isHighlighted: isHighlighted,
+            canRevert: canRevert,
+            canExport: canExport,
+            attachedSideQuestions: attachedSideQuestions,
+            canInsertToParent: canInsertToParent,
+            scrollHUD: scrollHUD,
+            onFollowStreamGrowth: { followStreamGrowth(proxy: proxy) },
+            onUndo: { msg in viewModel.requestUndo(for: msg) },
+            onExportMarkdown: { viewModel.exportMarkdown() },
+            onCompact: {
+                Task {
+                    _ = await viewModel.sendCompactCommand()
+                }
+            },
+            onStartNewSession: {
+                NotificationCenter.default.post(
+                    name: .startNewSessionForWorkspace,
+                    object: viewModel.workspaceName
+                )
+            },
+            onStopWorkflow: {
+                handleCancel()
+            },
+            onSelectSubagent: { sa in
+                selectedSubagentDetail = sa
+            },
+            onFork: { target in
+                if let stepIdx = target.effectiveStepIndex {
+                    Task { await viewModel.forkConversation(at: stepIdx, createWorktree: false) }
+                }
+            },
+            onNarrate: { text in
+                narrationPlayer.play(text: text, baseURL: AppSettings.shared.gatewayURL)
+            },
+            onAskBtw: { stepIdx, preview in
+                btwSheetPresentation = BtwSheetPresentation(anchorStepIndex: stepIdx, anchorPreview: preview)
+            },
+            onOpenSideQuestion: { targetId in
+                NotificationCenter.default.post(name: .openConversationById, object: targetId)
+            },
+            onInsertToParent: { text in
+                viewModel.insertConclusionIntoParent(text: text)
+            },
+            makeShareContext: { shareContext(for: message) }
+        )
+        .equatable()
+        .id(message.id)
+        .mgyOnGeometryChange(for: RowVerticalSpan.self) { geo in
+            let f = geo.frame(in: .named("ChatScrollContentSpace"))
+            return RowVerticalSpan(
+                minY: (f.minY * 2).rounded() / 2,
+                maxY: (f.maxY * 2).rounded() / 2
+            )
+        } action: { span in
+            recordRowContentSpan(span, for: message.id)
+        }
+        .onAppear {
+            scrollHUD.materializedMessageIds.insert(message.id)
+            if isLast {
+                scrollHUD.lastRowMaterialized = true
+                let dist = scrollHUD.lastQuantizedDistanceFromBottom
+                if scrollHUD.hasUserInteracted
+                    && scrollHUD.hasUserManuallyScrolledThisVisit
+                    && scrollHUD.wasScrollingDownward
+                    && !scrollHUD.isRecentlyProgrammaticScrolling
+                    && (scrollHUD.isUserDragging || scrollHUD.isScrollMoving)
+                    && dist >= -32 && dist <= 24 {
+                    scrollHUD.enterFollowingBottom()
+                    ChatScrollBookmarkStore.shared.clear(for: viewModel.cascadeId)
+                    if !scrollHUD.isNearBottom {
+                        scrollHUD.isNearBottom = true
+                        updateCurrentVisibleTurn(viewportHeight: currentViewportHeight)
+                    }
+                    hideStepperImmediately()
+                }
+            }
+        }
+        .onDisappear {
+            scrollHUD.materializedMessageIds.remove(message.id)
+            if useLazyMessagesStack {
+                scrollHUD.rowFramesInContent.removeValue(forKey: message.id)
+            }
+            scrollHUD.lastRowMaterialized = scrollHUD.isLastRowMaterialized(
+                lastMessageId: viewModel.messages.last?.id,
+                useLazyStack: useLazyMessagesStack
+            )
+        }
+    }
+
+    private func recordRowContentSpan(_ span: RowVerticalSpan, for messageId: String) {
+        scrollHUD.rowFramesInContent[messageId] = span
+        if scrollHUD.entryPhase == .anchoringTarget,
+           scrollHUD.pendingAnchor?.messageId == messageId,
+           !scrollHUD.hasUserManuallyScrolledThisVisit {
+            if scrollHUD.bottomPinner?.applyPendingAnchorIfReady(using: span) == true {
+                syncPostEntryVisualState()
+            }
+        }
+    }
+    
+    /// 基于 `ChatScrollContentSpace` 静态行坐标与底层 `UIScrollView` 实时偏移推算当前视口内的可见消息区间，
+    /// 完全取代逐行 120Hz `GeometryReader` + `PreferenceKey` 归约。
+    func computeVisibleMessageSpans(
+        viewportHeight: CGFloat,
+        margin: CGFloat = -8,
+        onlyMaterialized: Bool = false
+    ) -> (spans: [(id: String, minY: CGFloat, maxY: CGFloat)], effectiveHeight: CGFloat) {
+        let effectiveHeight = viewportHeight > 0 ? viewportHeight : (currentViewportHeight > 0 ? currentViewportHeight : 600)
+        let visibleTopContentY: CGFloat
+        if let sv = scrollHUD.underlyingScrollView, sv.bounds.height > 1 {
+            let originY = scrollHUD.bottomPinner?.contentOriginYInScrollView() ?? 0
+            visibleTopContentY = sv.contentOffset.y + sv.adjustedContentInset.top - originY
+        } else if scrollHUD.lastQuantizedOffsetY >= 0 {
+            visibleTopContentY = scrollHUD.lastQuantizedOffsetY
+        } else {
+            visibleTopContentY = 0
+        }
+
+        let rendered = visibleRenderedMessages
+        let minVisibleY = -margin
+        let maxVisibleY = effectiveHeight + margin
+        var result: [(id: String, minY: CGFloat, maxY: CGFloat)] = []
+        result.reserveCapacity(min(rendered.count, 16))
+        for msg in rendered {
+            if onlyMaterialized && !scrollHUD.materializedMessageIds.contains(msg.id) {
+                continue
+            }
+            guard let span = scrollHUD.rowFramesInContent[msg.id] else { continue }
+            let viewMinY = span.minY - visibleTopContentY
+            let viewMaxY = span.maxY - visibleTopContentY
+            if viewMaxY > minVisibleY && viewMinY < maxVisibleY {
+                result.append((id: msg.id, minY: viewMinY, maxY: viewMaxY))
+            }
+        }
+        return (result, effectiveHeight)
+    }
+
+    func hasAnyMaterializedMessageInViewport(viewportHeight: CGFloat, margin: CGFloat = 80) -> Bool {
+        guard !scrollHUD.materializedMessageIds.isEmpty else { return false }
+        let (spans, _) = computeVisibleMessageSpans(
+            viewportHeight: viewportHeight,
+            margin: margin,
+            onlyMaterialized: true
+        )
+        if !spans.isEmpty {
+            return true
+        }
+        // 刚挂载尚未回报静态几何坐标的行视为有效，避免首帧误触发空白自愈
+        let hasRecordedAnyMaterialized = scrollHUD.materializedMessageIds.contains {
+            scrollHUD.rowFramesInContent[$0] != nil
+        }
+        return !hasRecordedAnyMaterialized
+    }
+
+    func updateCurrentVisibleTurn(viewportHeight: CGFloat) {
+        let (visibleInViewport, effectiveHeight) = computeVisibleMessageSpans(
+            viewportHeight: viewportHeight,
+            margin: -8,
+            onlyMaterialized: false
+        )
+        let anchorY = effectiveHeight * 0.45
+        let bestGeo = visibleInViewport.min { a, b in
+            let distA: CGFloat = (anchorY >= a.minY && anchorY <= a.maxY) ? 0 : min(abs(a.minY - anchorY), abs(a.maxY - anchorY))
+            let distB: CGFloat = (anchorY >= b.minY && anchorY <= b.maxY) ? 0 : min(abs(b.minY - anchorY), abs(b.maxY - anchorY))
+            if abs(distA - distB) > 1 {
+                return distA < distB
+            }
+            return a.minY > b.minY
+        }
+        if let bestId = bestGeo?.id {
+            scrollHUD.lastKnownVisibleMessageId = bestId
+        }
+
+        let turns = viewModel.turns
+        guard !turns.isEmpty else {
+            if scrollHUD.currentVisibleTurnIndex != 1 { scrollHUD.currentVisibleTurnIndex = 1 }
+            return
+        }
+        
+        // 1. 若用户刚从大纲导轨手动点选了某一轮，且尚未手动拖动滚动条，保持所选轮次
+        if let locked = scrollHUD.lockedTurnIndex, turns.contains(where: { $0.turnIndex == locked }) {
+            if scrollHUD.currentVisibleTurnIndex != locked {
+                scrollHUD.currentVisibleTurnIndex = locked
+            }
+            return
+        }
+        
+        // 2. 若初始尚未完成滚动对齐，或当前位于会话底部区域，直接对应最新一轮
+        if !hasInitiallyAligned || scrollHUD.isNearBottom {
+            let lastIdx = turns.last?.turnIndex ?? 1
+            if scrollHUD.currentVisibleTurnIndex != lastIdx {
+                scrollHUD.currentVisibleTurnIndex = lastIdx
+            }
+            return
+        }
+        
+        // 3. 根据当前视口内可见的消息几何位置，计算处于阅读视觉重心处的消息所属轮次
+        guard !visibleInViewport.isEmpty else { return }
+        
+        // 若首条已加载消息已在视口顶部附近，定位到它实际所属的轮次（避免未加载更早历史时误报第 1 轮）
+        if let firstMsgId = viewModel.messages.first?.id,
+           let firstGeo = visibleInViewport.first(where: { $0.id == firstMsgId }),
+           firstGeo.minY >= -24 {
+            let firstLoadedIdx = turns.first(where: { $0.messages.contains(where: { $0.id == firstMsgId }) })?.turnIndex
+                ?? (viewModel.hasMore ? nil : turns.first?.turnIndex)
+            if let resolved = firstLoadedIdx, scrollHUD.currentVisibleTurnIndex != resolved {
+                scrollHUD.currentVisibleTurnIndex = resolved
+            }
+            return
+        }
+        
+        if let targetId = bestGeo?.id,
+           let matchedTurn = turns.first(where: { $0.messages.contains(where: { $0.id == targetId }) }) {
+            if scrollHUD.currentVisibleTurnIndex != matchedTurn.turnIndex {
+                scrollHUD.currentVisibleTurnIndex = matchedTurn.turnIndex
+            }
+        }
+    }
+    
+    func shareContext(for message: ChatMessage) -> ShareCardContext {
+        var question: ChatMessage?
+        if let idx = viewModel.messages.firstIndex(where: { $0.id == message.id }) {
+            for candidate in viewModel.messages[..<idx].reversed() {
+                if case .user = candidate.sender {
+                    question = candidate.hasQuestionContent ? candidate : nil
+                    break
+                }
+            }
+        }
+        let badge = ShareCardContext.resolveModel(
+            for: message,
+            in: viewModel.messages,
+            activeModel: viewModel.activeModel,
+            activeModelName: viewModel.activeModelName
+        )
+        return ShareCardContext(
+            sessionTitle: viewModel.currentTitle,
+            modelName: badge.name,
+            modelIsClaude: badge.isClaude,
+            startedAtISO: viewModel.startedAt,
+            previousMessage: question
+        )
+    }
+    
+    @ViewBuilder
+    func loadOlderMessagesButton(proxy: ScrollViewProxy) -> some View {
+        Button(action: {
+            scrollHUD.enterUserBrowsing()
+            let currentTopId = viewModel.messages.first?.id
+            Task {
+                await viewModel.loadOlderMessages()
+                if let topId = currentTopId {
+                    scrollHUD.markProgrammaticScroll()
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(topId, anchor: .top)
+                    }
+                }
+            }
+        }) {
+            if viewModel.isLoadingOlder {
+                ProgressView()
+                    .scaleEffect(0.9)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 13))
+                    Text("查看更早的消息")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Color(uiColor: .secondarySystemBackground).opacity(0.8))
+                .clipShape(Capsule())
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+    
+
+    @ViewBuilder
+    var emptyStateView: some View {
+        if AppSettings.shared.shouldShowNewChatLaunchpad && viewModel.branchOrigin == nil {
+            NewChatLaunchpadView(
+                viewModel: viewModel,
+                isKeyboardFocused: isInputFocused,
+                isAwaitingInitialAutoFocus: initialKeyboardLatch && viewModel.pendingInteraction == nil,
+                onFillPrompt: { prompt in
+                    viewModel.inputText = prompt
+                    if prompt.contains("[") && prompt.contains("]") {
+                        viewModel.pendingPlaceholderSearchStartUTF16 = 0
+                        viewModel.pendingSelectFirstPlaceholder = true
+                    }
+                    hasAutoFocused = true
+                    isInputFocused = true
+                },
+                onSelectWorkflowTemplate: { templatePrompt in
+                    viewModel.applyWorkflowTemplate(templatePrompt)
+                    hasAutoFocused = true
+                    isInputFocused = true
+                },
+                onSelectSlashCommand: { cmd in
+                    if cmd.name.lowercased() == "workflow" && (cmd.definitionPath ?? "").isEmpty {
+                        autoFocusTask?.cancel()
+                        hasAutoFocused = true
+                        initialKeyboardLatch = false
+                        isInputFocused = false
+                        showWorkflowTemplateSheet = true
+                    } else {
+                        viewModel.selectSlashCommand(cmd)
+                        hasAutoFocused = true
+                        isInputFocused = true
+                    }
+                },
+                onSwitchWorkspace: {
+                    autoFocusTask?.cancel()
+                    hasAutoFocused = true
+                    initialKeyboardLatch = false
+                    isInputFocused = false
+                    showDraftWorkspaceSwitcher = true
+                },
+                onTapDirtyFiles: {
+                    if !viewModel.isDraftConversation {
+                        autoFocusTask?.cancel()
+                        hasAutoFocused = true
+                        initialKeyboardLatch = false
+                        isInputFocused = false
+                        viewModel.openGitSheet()
+                    } else {
+                        viewModel.inputText = String(localized: "请先检查当前未提交的改动，指出潜在风险并给出优化建议")
+                        hasAutoFocused = true
+                        isInputFocused = true
+                    }
+                },
+                onDismissKeyboard: {
+                    autoFocusTask?.cancel()
+                    hasAutoFocused = true
+                    initialKeyboardLatch = false
+                    isInputFocused = false
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                },
+                onOpenWorkflowTemplates: {
+                    autoFocusTask?.cancel()
+                    hasAutoFocused = true
+                    initialKeyboardLatch = false
+                    isInputFocused = false
+                    showWorkflowTemplateSheet = true
+                }
+            )
+        } else {
+            VStack(spacing: 16) {
+                Spacer(minLength: 60)
+                
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.12))
+                        .frame(width: 58, height: 58)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundColor(.accentColor)
+                }
+                
+                VStack(spacing: 6) {
+                    Text(viewModel.currentTitle)
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    
+                    Text((viewModel.isPureChat || viewModel.currentTitle == String(localized: "新对话") || viewModel.currentTitle == "新对话") ? String(localized: "新对话模式，在下方输入指令开启对话") : String(localized: "已连接工作区，在下方输入指令开启对话"))
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                }
+                
+                Spacer(minLength: 60)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 32)
+        }
+    }
+    
+    // MARK: - Prompt Jump Stepper Helpers
+
+    /// 判断当前消息列表是否完整容纳于视口内（无纵向溢出可滚动距离）。
+    func isScrollContentFitting() -> Bool {
+        if let sv = scrollHUD.underlyingScrollView, sv.bounds.height > 1 {
+            let minY = -sv.adjustedContentInset.top
+            let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            return maxY <= minY + 1
+        }
+        return currentViewportHeight > 0 && scrollHUD.messagesContentHeight <= currentViewportHeight
+    }
+
+    /// 从底层 UIScrollView 实时读取精确距底距离（0 表示已贴最底或整屏内容未超视口），避免量化延迟导致底部误弹回底按钮
+    func liveDistanceFromBottom() -> CGFloat {
+        if let sv = scrollHUD.underlyingScrollView, sv.bounds.height > 1 {
+            let minY = -sv.adjustedContentInset.top
+            let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            if maxY <= minY + 1 {
+                return 0
+            }
+            return max(0, maxY - sv.contentOffset.y)
+        }
+        return max(0, scrollHUD.lastQuantizedDistanceFromBottom)
+    }
+
+    func handleStepperScrollProgress(anchorMaxY: CGFloat, isNear: Bool) {
+        if isNear || isInputFocused || viewModel.messages.isEmpty || liveDistanceFromBottom() < 64 {
+            hideStepperImmediately()
+            scrollHUD.lastAnchorMaxY = anchorMaxY
+            return
+        }
+        
+        if scrollHUD.lastAnchorMaxY == 0 {
+            scrollHUD.lastAnchorMaxY = anchorMaxY
+            return
+        }
+        
+        let delta = anchorMaxY - scrollHUD.lastAnchorMaxY
+        scrollHUD.lastAnchorMaxY = anchorMaxY
+        
+        // 程序化自动追底或处于自动跟底态时，内容流式增高会导致 anchorMaxY 短暂增大，绝不应误弹回底按钮
+        guard !scrollHUD.isRecentlyProgrammaticScrolling,
+              scrollHUD.hasUserInteracted else { return }
+        
+        // 仅在主动拖动或滚动惯性减速期间更新跳轮条显隐，忽略静止态的异步布局收敛
+        guard scrollHUD.isUserDragging || scrollHUD.isScrollMoving else { return }
+        
+        // 极端布局跳变防护（允许快速惯性滑动正常唤醒跳轮条）
+        guard abs(delta) < 2000, abs(delta) > 2 else { return }
+        
+        if delta > 0 {
+            // 上滑（翻看旧历史 / 内容向下，anchorMaxY 增加）-> 唤醒完全可见 (1.0)，重置 3s 渐隐与 10s 全隐定时器
+            wakeStepper()
+        } else {
+            // 下滑（滑向底部新消息 / 内容向上，anchorMaxY 减小）-> 立即渐隐至 30% 半隐藏，重置 10s 全隐定时器
+            dimStepperOnScrollDown()
+        }
+    }
+    
+    func wakeStepper() {
+        guard !viewModel.messages.isEmpty,
+              !scrollHUD.isNearBottom,
+              liveDistanceFromBottom() >= 68,
+              !isInputFocused else {
+            if scrollHUD.isNearBottom || liveDistanceFromBottom() < 64 {
+                hideStepperImmediately()
+            }
+            return
+        }
+        let needsReveal = scrollHUD.stepperOpacity < 0.99
+        if needsReveal {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                scrollHUD.stepperOpacity = 1.0
+            }
+        }
+        let now = Date()
+        if needsReveal || now.timeIntervalSince(scrollHUD.lastStepperScheduleAt) >= 0.35 {
+            scrollHUD.lastStepperScheduleAt = now
+            scheduleStepperTimers()
+        }
+    }
+    
+    func dimStepperOnScrollDown() {
+        guard !viewModel.messages.isEmpty,
+              !scrollHUD.isNearBottom,
+              liveDistanceFromBottom() >= 68,
+              !isInputFocused else {
+            if scrollHUD.isNearBottom || liveDistanceFromBottom() < 64 {
+                hideStepperImmediately()
+            }
+            return
+        }
+        let needsDim = scrollHUD.stepperOpacity > 0.3
+        if needsDim {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                scrollHUD.stepperOpacity = 0.3
+            }
+        }
+        let now = Date()
+        guard needsDim || scrollHUD.stepperHideTask == nil || now.timeIntervalSince(scrollHUD.lastStepperScheduleAt) >= 0.35 else {
+            return
+        }
+        scrollHUD.lastStepperScheduleAt = now
+        scrollHUD.stepperDimTask?.cancel()
+        scrollHUD.stepperHideTask?.cancel()
+        scrollHUD.stepperHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                scrollHUD.stepperOpacity = 0.0
+            }
+        }
+    }
+    
+    func scheduleStepperTimers() {
+        scrollHUD.stepperDimTask?.cancel()
+        scrollHUD.stepperHideTask?.cancel()
+        
+        // 停止滑动 3s 后，渐隐至 30% 半隐藏
+        scrollHUD.stepperDimTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                scrollHUD.stepperOpacity = 0.3
+            }
+        }
+        
+        // 停止滑动 10s 后，完全隐藏 (0.0)
+        scrollHUD.stepperHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                scrollHUD.stepperOpacity = 0.0
+            }
+        }
+    }
+    
+    func hideStepperImmediately() {
+        scrollHUD.stepperDimTask?.cancel()
+        scrollHUD.stepperHideTask?.cancel()
+        if scrollHUD.stepperOpacity > 0 {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                scrollHUD.stepperOpacity = 0.0
+            }
+        }
+    }
+    
+    func jumpToTurn(_ turn: ConversationTurn) {
+        activeTurnJumpTask?.cancel()
+        scrollHUD.lockedTurnIndex = turn.turnIndex
+        scrollHUD.currentVisibleTurnIndex = turn.turnIndex
+
+        if viewModel.messages.contains(where: { $0.id == turn.firstMessageId }) {
+            if jumpTransitionDimmed || jumpingToTurnIndex != nil {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    jumpTransitionDimmed = false
+                    jumpingToTurnIndex = nil
+                }
+            }
+            targetScrollTurnId = turn.firstMessageId
+            return
+        }
+
+        activeTurnJumpTask = Task { @MainActor in
+            withAnimation(.easeOut(duration: 0.14)) {
+                jumpingToTurnIndex = turn.turnIndex
+                jumpTransitionDimmed = true
+            }
+            _ = await viewModel.loadMessagesThrough(
+                targetMessageId: turn.firstMessageId,
+                targetOffset: turn.messageOffset
+            )
+            guard !Task.isCancelled else { return }
+
+            if !useLazyMessagesStack && ChatView.shouldUseLazyStack(for: viewModel.messages) {
+                useLazyMessagesStack = true
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                guard !Task.isCancelled else { return }
+            }
+
+            let resolvedId: String? = {
+                if viewModel.messages.contains(where: { $0.id == turn.firstMessageId }) {
+                    return turn.firstMessageId
+                }
+                if let matched = viewModel.turns.first(where: { $0.turnIndex == turn.turnIndex })?.messages.first?.id {
+                    return matched
+                }
+                return viewModel.messages.first?.id
+            }()
+
+            if let targetId = resolvedId {
+                targetScrollTurnId = targetId
+            }
+
+            try? await Task.sleep(nanoseconds: 110_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                jumpTransitionDimmed = false
+                jumpingToTurnIndex = nil
+            }
+        }
+    }
+
+    private func jumpToPreviousTurn() {
+        let turns = viewModel.turns
+        guard !turns.isEmpty else { return }
+        let targetIdx = max(1, scrollHUD.currentVisibleTurnIndex - 1)
+        if let match = turns.first(where: { $0.turnIndex == targetIdx }) {
+            jumpToTurn(match)
+        }
+    }
+    
+    private func jumpToNextTurnOrBottom() {
+        let turns = viewModel.turns
+        guard !turns.isEmpty else { return }
+        let lastIdx = turns.last?.turnIndex ?? 1
+        if scrollHUD.currentVisibleTurnIndex < lastIdx {
+            let targetIdx = scrollHUD.currentVisibleTurnIndex + 1
+            if let match = turns.first(where: { $0.turnIndex == targetIdx }) {
+                wakeStepper()
+                jumpToTurn(match)
+            }
+        } else {
+            forceJumpToBottom()
+        }
+    }
+    
+    private func forceJumpToBottom() {
+        activeTurnJumpTask?.cancel()
+        activeTurnJumpTask = nil
+        if jumpTransitionDimmed || jumpingToTurnIndex != nil {
+            withAnimation(.easeOut(duration: 0.16)) {
+                jumpTransitionDimmed = false
+                jumpingToTurnIndex = nil
+            }
+        }
+        scrollHUD.lockedTurnIndex = nil
+        hideStepperImmediately()
+        targetScrollTurnId = "BOTTOM_ANCHOR"
+    }
+}
+
+/// 独立观察 `scrollHUD` 的浮动跳轮条容器，避免 `stepperOpacity` / `currentVisibleTurnIndex` 变化触发整页消息列表重算。
+private struct ChatStepperOverlayView: View {
+    let scrollHUD: ChatScrollHUDState
+    let totalTurns: Int
+    let onJumpPrevious: () -> Void
+    let onJumpNextOrBottom: () -> Void
+    let onForceJumpBottom: () -> Void
+
+    var body: some View {
+        let opacity = scrollHUD.stepperOpacity
+        let currentTurn = scrollHUD.currentVisibleTurnIndex
+        if opacity > 0.01 && !scrollHUD.isNearBottom {
+            PromptJumpStepperView(
+                currentTurn: currentTurn,
+                totalTurns: totalTurns,
+                isAtTop: currentTurn <= 1,
+                isAtLastTurn: currentTurn >= totalTurns,
+                onJumpPrevious: onJumpPrevious,
+                onJumpNextOrBottom: onJumpNextOrBottom,
+                onForceJumpBottom: onForceJumpBottom
+            )
+            .opacity(opacity)
+            .allowsHitTesting(opacity > 0.05)
+            .transition(.opacity)
+        }
+    }
+}
+
+/// 通过 `Equatable` 隔离每条历史消息行：滚动、输入框打字或顶部状态变更时，内容未变的消息行跳过 body 重建与 Markdown 块求值。
+private struct EquatableMessageRow: View, Equatable {
+    let message: ChatMessage
+    let isActive: Bool
+    let isActivePlan: Bool
+    let isScheduledTaskPrompt: Bool
+    let isHighlighted: Bool
+    let canRevert: Bool
+    let canExport: Bool
+    let attachedSideQuestions: [SideQuestionCardItem]
+    let canInsertToParent: Bool
+    let scrollHUD: ChatScrollHUDState
+    let onFollowStreamGrowth: () -> Void
+    let onUndo: (ChatMessage) -> Void
+    let onExportMarkdown: () -> Void
+    let onCompact: () -> Void
+    let onStartNewSession: () -> Void
+    let onStopWorkflow: () -> Void
+    let onSelectSubagent: (SubagentItem) -> Void
+    let onFork: (ChatMessage) -> Void
+    let onNarrate: (String) -> Void
+    let onAskBtw: (Int?, String) -> Void
+    let onOpenSideQuestion: (String) -> Void
+    let onInsertToParent: (String) -> Void
+    let makeShareContext: () -> ShareCardContext
+
+    static func == (lhs: EquatableMessageRow, rhs: EquatableMessageRow) -> Bool {
+        lhs.message == rhs.message
+            && lhs.isActive == rhs.isActive
+            && lhs.isActivePlan == rhs.isActivePlan
+            && lhs.isScheduledTaskPrompt == rhs.isScheduledTaskPrompt
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.canRevert == rhs.canRevert
+            && lhs.canExport == rhs.canExport
+            && lhs.attachedSideQuestions == rhs.attachedSideQuestions
+            && lhs.canInsertToParent == rhs.canInsertToParent
+    }
+
+    var body: some View {
+        let bubble: (ChatMessage, Bool) -> MessageBubbleView = { msg, streaming in
+            MessageBubbleView(
+                message: msg,
+                isActiveToolBatch: isActive,
+                isActivePlan: isActivePlan,
+                isStreaming: streaming,
+                isScheduledTaskPrompt: isScheduledTaskPrompt,
+                onUndo: canRevert ? onUndo : nil,
+                onExportMarkdown: canExport ? onExportMarkdown : nil,
+                onCompact: onCompact,
+                onStartNewSession: onStartNewSession,
+                onStopWorkflow: onStopWorkflow,
+                onSelectSubagent: onSelectSubagent,
+                onFork: onFork,
+                onNarrate: onNarrate,
+                onAskBtw: onAskBtw,
+                onInsertToParent: canInsertToParent ? onInsertToParent : nil,
+                makeShareContext: makeShareContext
+            )
+        }
+        VStack(alignment: .leading, spacing: 2) {
+            Group {
+                if message.isAgent {
+                    // 流式文本按稳定速度播放，并在播放过程中由底层 UIScrollView 同步贴底
+                    PacedAgentRow(
+                        message: message,
+                        isActive: isActive,
+                        scrollHUD: scrollHUD,
+                        onGrow: onFollowStreamGrowth
+                    ) { pacedMessage, isStreaming in
+                        bubble(pacedMessage, isStreaming)
+                    }
+                } else {
+                    bubble(message, false)
+                }
+            }
+            if !attachedSideQuestions.isEmpty {
+                SideQuestionInlineCardsSection(
+                    items: attachedSideQuestions,
+                    onOpen: onOpenSideQuestion
+                )
+            }
+        }
+        .overlay(
+            Group {
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.indigo, lineWidth: 2)
+                        .shadow(color: Color.indigo.opacity(0.35), radius: 6)
+                        .padding(.horizontal, 2)
+                        .transition(.opacity)
+                }
+            }
+        )
+    }
+}

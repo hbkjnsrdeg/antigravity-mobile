@@ -1,0 +1,2048 @@
+package com.antigravity.mobile.data.service
+
+import com.antigravity.mobile.data.model.ModelDefaults
+import com.antigravity.mobile.ui.util.loc
+import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import com.antigravity.mobile.data.model.ConversationItem
+import com.antigravity.mobile.data.model.LocalDraftSession
+import com.antigravity.mobile.data.model.McpServerState
+import com.antigravity.mobile.data.model.ModelsResponse
+import com.antigravity.mobile.data.model.ProjectItem
+import com.antigravity.mobile.data.model.SkillInfo
+import com.antigravity.mobile.data.model.QuotaBucketKind
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+class PreferencesManager(context: Context) {
+    private val appContext = context.applicationContext
+    private val securePrefs: SharedPreferences? = try {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            context,
+            "agy_secure_prefs",
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    } catch (e: Exception) {
+        Log.e("PreferencesManager", "Failed to init EncryptedSharedPreferences: ${e.message}")
+        null
+    }
+
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("agy_standard_prefs", Context.MODE_PRIVATE)
+
+    // Keep backing helpers initialized before any StateFlow initializers or init blocks read them.
+    private val draftJson = JsonConfig.instance
+    private val memDraftImages = android.util.LruCache<String, List<ByteArray>>(16)
+    // Serializes draft image file writes/deletes off the main thread in strict FIFO order.
+    private val draftImageDiskExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "mgy-draft-img-io").apply { isDaemon = true }
+    }
+    private val deletedTombstoneTTL = 600_000L
+    private val roamingSyncScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob()
+    )
+    @Volatile private var isApplyingRemoteUIPrefs: Boolean = false
+    @Volatile private var lastRemoteUIPrefsUpdatedAtMs: Long = 0L
+
+    init {
+        if (!prefs.getBoolean(KEY_DISPLAY_OPTIONS_MIGRATED_V1, false)) {
+            val legacyCompact = prefs.getBoolean(KEY_KNOWLEDGE_MODE, false)
+            val legacyCollapseTools = prefs.getBoolean(KEY_COMPACT_COLLAPSE_TOOLS, true)
+            val legacyCollapseTasks = prefs.getBoolean(KEY_COMPACT_COLLAPSE_TASKS, true)
+            val legacyHideHealthyCtx = prefs.getBoolean(KEY_COMPACT_HIDE_HEALTHY_CONTEXT, false)
+            prefs.edit()
+                .putBoolean(KEY_SHOW_TOOL_DETAILS, !(legacyCompact && legacyCollapseTools))
+                .putBoolean(KEY_SHOW_RUNNING_TASKS_EXPANDED, !(legacyCompact && legacyCollapseTasks))
+                .putBoolean(KEY_SHOW_ALWAYS_CONTEXT_METER, !(legacyCompact && legacyHideHealthyCtx))
+                .putBoolean(KEY_DISPLAY_OPTIONS_MIGRATED_V1, true)
+                .apply()
+        }
+    }
+
+    @Volatile
+    var isApplyingGatewayProfile: Boolean = false
+
+    @Volatile
+    var onActiveProfileMutated: (() -> Unit)? = null
+
+    private fun currentNamespace(): String =
+        com.antigravity.mobile.data.model.GatewayRuntimeState.activeStorageNamespace.trim()
+
+    private fun scopedKey(baseKey: String, namespace: String = currentNamespace()): String {
+        val ns = namespace.trim()
+        return if (ns.isEmpty()) baseKey else "p_${ns}_$baseKey"
+    }
+
+    private fun notifyActiveProfileMutatedIfNeeded() {
+        if (!isApplyingGatewayProfile) {
+            onActiveProfileMutated?.invoke()
+        }
+    }
+
+    fun switchStorageNamespace(namespace: String) {
+        memDeviceToken = null
+        memDeviceTokenLoaded = false
+        memE2eeKeyB64 = null
+        memE2eeKeyLoaded = false
+        memDeletedConversations = null
+        memMcpServers = null
+        memSkills = null
+        memDraftImages.evictAll()
+        lastRemoteUIPrefsUpdatedAtMs = 0L
+        _modelCatalogFlow.value = cachedModelCatalog
+        _gatewayPlatformFlow.value = gatewayPlatform
+        _gatewayBaseUrlFlow.value = gatewayBaseUrl
+    }
+
+    // MARK: - Per-Profile Secure Credentials & Profile Registry
+
+    fun readLegacyDeviceToken(): String? = securePrefs?.getString(KEY_DEVICE_TOKEN, null)
+    fun readLegacyDeviceId(): String? = securePrefs?.getString(KEY_DEVICE_ID, null)
+    fun readLegacyE2eeKeyB64(): String? = securePrefs?.getString(KEY_E2EE_KEY_B64, null)
+
+    fun clearLegacyCredentials() {
+        securePrefs?.edit()
+            ?.remove(KEY_DEVICE_TOKEN)
+            ?.remove(KEY_DEVICE_ID)
+            ?.remove(KEY_E2EE_KEY_B64)
+            ?.apply()
+        memDeviceToken = null
+        memDeviceTokenLoaded = false
+        memE2eeKeyB64 = null
+        memE2eeKeyLoaded = false
+    }
+
+    fun readProfileDeviceToken(profileId: String): String? =
+        securePrefs?.getString("p_${profileId}_$KEY_DEVICE_TOKEN", null)
+
+    fun readProfileDeviceId(profileId: String): String? =
+        securePrefs?.getString("p_${profileId}_$KEY_DEVICE_ID", null)
+
+    fun readProfileE2eeKeyB64(profileId: String): String? =
+        securePrefs?.getString("p_${profileId}_$KEY_E2EE_KEY_B64", null)
+
+    fun writeProfileCredentials(
+        profileId: String,
+        deviceToken: String?,
+        deviceId: String?,
+        e2eeKeyB64: String?
+    ) {
+        val sp = securePrefs ?: return
+        val editor = sp.edit()
+        if (!deviceToken.isNullOrBlank()) editor.putString("p_${profileId}_$KEY_DEVICE_TOKEN", deviceToken)
+        if (!deviceId.isNullOrBlank()) editor.putString("p_${profileId}_$KEY_DEVICE_ID", deviceId)
+        if (!e2eeKeyB64.isNullOrBlank()) editor.putString("p_${profileId}_$KEY_E2EE_KEY_B64", e2eeKeyB64)
+        editor.apply()
+    }
+
+    fun clearProfileCredentials(profileId: String) {
+        securePrefs?.edit()
+            ?.remove("p_${profileId}_$KEY_DEVICE_TOKEN")
+            ?.remove("p_${profileId}_$KEY_DEVICE_ID")
+            ?.remove("p_${profileId}_$KEY_E2EE_KEY_B64")
+            ?.apply()
+    }
+
+    fun loadGatewayProfilesJson(): String? = prefs.getString(KEY_GATEWAY_PROFILES_V1, null)
+
+    fun saveGatewayProfilesJson(jsonStr: String) {
+        prefs.edit().putString(KEY_GATEWAY_PROFILES_V1, jsonStr).apply()
+    }
+
+    var savedActiveProfileId: String?
+        get() = prefs.getString(KEY_ACTIVE_GATEWAY_PROFILE_ID_V1, null)
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_ACTIVE_GATEWAY_PROFILE_ID_V1).apply()
+            } else {
+                prefs.edit().putString(KEY_ACTIVE_GATEWAY_PROFILE_ID_V1, value).apply()
+            }
+        }
+
+    fun applyProfile(
+        profile: com.antigravity.mobile.data.model.GatewayProfile,
+        profileDeviceToken: String?,
+        profileDeviceId: String?,
+        profileE2eeKeyB64: String?
+    ) {
+        isApplyingGatewayProfile = true
+        try {
+            if (isDemoMode) {
+                prefs.edit().putBoolean(KEY_IS_DEMO_MODE, false).apply()
+                _isDemoModeFlow.value = false
+                DemoGateway.isEnabled = false
+            }
+            deviceToken = profileDeviceToken
+            deviceId = profileDeviceId
+            e2eeKeyB64 = profileE2eeKeyB64
+
+            val editor = prefs.edit()
+            fun putOrRemove(key: String, v: String?) {
+                val clean = v?.trim()?.trimEnd('/')
+                if (clean.isNullOrBlank()) editor.remove(key) else editor.putString(key, clean)
+            }
+            putOrRemove(KEY_GATEWAY_URL, profile.gatewayBaseUrl)
+            putOrRemove(KEY_PRIMARY_CLOUD_URL, profile.primaryCloudUrl)
+            putOrRemove(KEY_LAN_URL, profile.lanServerUrl)
+            putOrRemove(KEY_RELAY_URL, profile.relayServerUrl)
+            putOrRemove(KEY_CUSTOM_URL, profile.customServerUrl)
+            val plat = profile.platform?.trim()?.lowercase()
+            if (plat.isNullOrBlank()) editor.remove(KEY_GATEWAY_PLATFORM) else editor.putString(KEY_GATEWAY_PLATFORM, plat)
+            editor.apply()
+
+            switchStorageNamespace(profile.storageNamespace)
+        } finally {
+            isApplyingGatewayProfile = false
+        }
+    }
+
+    fun clearActiveGatewayEndpointsOnly() {
+        isApplyingGatewayProfile = true
+        try {
+            clearLegacyCredentials()
+            prefs.edit()
+                .remove(KEY_GATEWAY_URL)
+                .remove(KEY_PRIMARY_CLOUD_URL)
+                .remove(KEY_LAN_URL)
+                .remove(KEY_RELAY_URL)
+                .remove(KEY_CUSTOM_URL)
+                .remove(KEY_GATEWAY_PLATFORM)
+                .apply()
+            _gatewayPlatformFlow.value = null
+            _gatewayBaseUrlFlow.value = null
+            _modelCatalogFlow.value = null
+        } finally {
+            isApplyingGatewayProfile = false
+        }
+    }
+
+    fun clearStorageForNamespace(namespace: String) {
+        val ns = namespace.trim()
+        val editor = prefs.edit()
+        if (ns.isEmpty()) {
+            val allKeys = prefs.all.keys.toList()
+            for (k in allKeys) {
+                if (k == KEY_CACHED_PROJECTS ||
+                    k == KEY_CACHED_CONVERSATIONS ||
+                    k == KEY_DRAFT_SESSIONS ||
+                    k == KEY_CACHED_MCP_SERVERS ||
+                    k == KEY_CACHED_SKILLS ||
+                    k == KEY_CACHED_MODEL_CATALOG ||
+                    k == KEY_DELETED_CONVERSATIONS ||
+                    k == KEY_PINNED_CONVERSATIONS ||
+                    k.startsWith(KEY_LAST_VIEW_PREFIX) ||
+                    k.startsWith(KEY_DRAFT_TEXT_PREFIX) ||
+                    k.startsWith("draft_files_") ||
+                    k.startsWith(KEY_DRAFT_IMAGE_METAS_PREFIX) ||
+                    k == KEY_DRAFT_SYNC_GLOBAL_REV ||
+                    k == KEY_DRAFT_SCOPE_REVS ||
+                    k == KEY_DRAFT_REMOVED_ATTACHMENT_IDS ||
+                    k == KEY_DRAFT_RICH_TEXT_BY_SCOPE ||
+                    k == KEY_DRAFT_KNOWN_ACTIVE_SCOPES ||
+                    k.startsWith(KEY_WS_NOTE_PREFIX)
+                ) {
+                    editor.remove(k)
+                }
+            }
+            try {
+                java.io.File(appContext.filesDir, "draft_files").listFiles()?.forEach { f ->
+                    if (f.name != "profiles") f.deleteRecursively()
+                }
+                java.io.File(appContext.cacheDir, "draft_images").listFiles()?.forEach { f ->
+                    if (f.name != "profiles") f.deleteRecursively()
+                }
+            } catch (_: Exception) {}
+        } else {
+            val prefix = "p_${ns}_"
+            for (k in prefs.all.keys.toList()) {
+                if (k.startsWith(prefix)) {
+                    editor.remove(k)
+                }
+            }
+            try {
+                java.io.File(appContext.filesDir, "draft_files/profiles/$ns").deleteRecursively()
+                java.io.File(appContext.cacheDir, "draft_images/profiles/$ns").deleteRecursively()
+            } catch (_: Exception) {}
+        }
+        editor.apply()
+        if (ns == currentNamespace()) {
+            memDeletedConversations = null
+            memMcpServers = null
+            memSkills = null
+            memDraftImages.evictAll()
+            _modelCatalogFlow.value = null
+        }
+    }
+
+    fun containsCachedCascade(cascadeId: String, namespace: String): Boolean {
+        if (cascadeId.isBlank()) return false
+        val raw = prefs.getString(scopedKey(KEY_CACHED_CONVERSATIONS, namespace), null)
+        if (!raw.isNullOrBlank() && raw.contains("\"$cascadeId\"")) {
+            return true
+        }
+        return false
+    }
+
+    private val _themeModeFlow = MutableStateFlow(themeMode)
+    val themeModeFlow: StateFlow<String> = _themeModeFlow.asStateFlow()
+
+    private val _appLanguageFlow = MutableStateFlow(appLanguage)
+    val appLanguageFlow: StateFlow<String> = _appLanguageFlow.asStateFlow()
+
+    private val _gatewayPlatformFlow = MutableStateFlow(gatewayPlatform)
+    val gatewayPlatformFlow: StateFlow<String?> = _gatewayPlatformFlow.asStateFlow()
+
+    private val _gatewayBaseUrlFlow = MutableStateFlow(gatewayBaseUrl)
+    val gatewayBaseUrlFlow: StateFlow<String?> = _gatewayBaseUrlFlow.asStateFlow()
+
+    var isDemoMode: Boolean
+        get() = prefs.getBoolean(KEY_IS_DEMO_MODE, false)
+        private set(value) {
+            prefs.edit().putBoolean(KEY_IS_DEMO_MODE, value).apply()
+            _isDemoModeFlow.value = value
+        }
+
+    private val _isDemoModeFlow = MutableStateFlow(prefs.getBoolean(KEY_IS_DEMO_MODE, false))
+    val isDemoModeFlow: StateFlow<Boolean> = _isDemoModeFlow.asStateFlow()
+
+    fun enterDemoMode() {
+        isDemoMode = true
+        DemoGateway.isEnabled = true
+        DemoGateway.reset()
+        _gatewayPlatformFlow.value = "macos"
+        _gatewayBaseUrlFlow.value = DemoGateway.BASE_URL
+    }
+
+    fun exitDemoMode() {
+        isDemoMode = false
+        DemoGateway.isEnabled = false
+        DemoGateway.reset()
+        _gatewayPlatformFlow.value = gatewayPlatform
+        _gatewayBaseUrlFlow.value = gatewayBaseUrl
+    }
+
+    private val _enableVoiceModeFlow = MutableStateFlow(prefs.getBoolean(KEY_ENABLE_VOICE_MODE, false))
+    val enableVoiceModeFlow: StateFlow<Boolean> = _enableVoiceModeFlow.asStateFlow()
+
+    /** 语音连接失败排查气泡是否已展示过（安装后永久只弹一次，解除配对不重置） */
+    var hasShownVoiceTroubleshootBubble: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_TROUBLESHOOT_BUBBLE_SHOWN, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_VOICE_TROUBLESHOOT_BUBBLE_SHOWN, value).apply()
+        }
+
+    var weeklyPaceCursorEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WEEKLY_PACE_CURSOR, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_WEEKLY_PACE_CURSOR, value).apply()
+            _weeklyPaceCursorFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(weeklyPaceCursor = value) }
+        }
+
+    private val _weeklyPaceCursorFlow = MutableStateFlow(weeklyPaceCursorEnabled)
+    val weeklyPaceCursorFlow: StateFlow<Boolean> = _weeklyPaceCursorFlow.asStateFlow()
+
+    /** 长按模型选择器的行内是否显示对应额度池剩余百分比（默认开启） */
+    var modelPickerQuotaEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MODEL_PICKER_QUOTA_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MODEL_PICKER_QUOTA_ENABLED, value).apply()
+            _modelPickerQuotaEnabledFlow.value = value
+            ModelPickerQuotaCache.enabled.value = value
+            pushRoamingPref { it.updateUIPreferences(modelPickerQuotaEnabled = value) }
+        }
+
+    private val _modelPickerQuotaEnabledFlow = MutableStateFlow(modelPickerQuotaEnabled)
+    val modelPickerQuotaEnabledFlow: StateFlow<Boolean> = _modelPickerQuotaEnabledFlow.asStateFlow()
+
+    /** 模型选择器余量窗口：false = 5h（默认），true = Weekly */
+    var modelPickerQuotaWeekly: Boolean
+        get() = prefs.getBoolean(KEY_MODEL_PICKER_QUOTA_WEEKLY, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MODEL_PICKER_QUOTA_WEEKLY, value).apply()
+            ModelPickerQuotaCache.weekly.value = value
+            pushRoamingPref { it.updateUIPreferences(modelPickerQuotaWindow = if (value) "weekly" else "5h") }
+        }
+
+    private val modelPickerQuotaPrefsSynced: Unit = run {
+        ModelPickerQuotaCache.enabled.value = modelPickerQuotaEnabled
+        ModelPickerQuotaCache.weekly.value = modelPickerQuotaWeekly
+    }
+
+    var selectedQuotaBucket: QuotaBucketKind
+        get() = QuotaBucketKind.fromKey(prefs.getString(KEY_SELECTED_QUOTA_BUCKET, QuotaBucketKind.GEMINI_5H.key))
+        set(value) {
+            prefs.edit().putString(KEY_SELECTED_QUOTA_BUCKET, value.key).apply()
+            _selectedQuotaBucketFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(selectedQuotaBucket = value.key) }
+        }
+
+    private val _selectedQuotaBucketFlow = MutableStateFlow(selectedQuotaBucket)
+    val selectedQuotaBucketFlow: StateFlow<QuotaBucketKind> = _selectedQuotaBucketFlow.asStateFlow()
+
+    /** 新建对话页是否展示快捷启动台（默认开启；关闭后切回纯空白态并自动拉起键盘） */
+    var newChatLaunchpadEnabled: Boolean
+        get() = prefs.getBoolean(KEY_NEW_CHAT_LAUNCHPAD_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_NEW_CHAT_LAUNCHPAD_ENABLED, value).apply()
+            _newChatLaunchpadEnabledFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(newChatLaunchpadEnabled = value) }
+        }
+
+    private val _newChatLaunchpadEnabledFlow = MutableStateFlow(newChatLaunchpadEnabled)
+    val newChatLaunchpadEnabledFlow: StateFlow<Boolean> = _newChatLaunchpadEnabledFlow.asStateFlow()
+
+    /** 是否在聊天底边栏显示单会话权限胶囊（默认关闭；关闭时仍可长按右上角工具按钮修改当前会话权限） */
+    var showInputBarPermissionChip: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_INPUT_BAR_PERMISSION_CHIP, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_INPUT_BAR_PERMISSION_CHIP, value).apply()
+            _showInputBarPermissionChipFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(showInputBarPermissionChip = value) }
+        }
+
+    private val _showInputBarPermissionChipFlow = MutableStateFlow(showInputBarPermissionChip)
+    val showInputBarPermissionChipFlow: StateFlow<Boolean> = _showInputBarPermissionChipFlow.asStateFlow()
+
+    /** 点击停止按钮时是否弹窗进行二次确认（默认关闭；开启后所有停止按钮均先弹窗确认，防止误触中断任务） */
+    var confirmBeforeStop: Boolean
+        get() = prefs.getBoolean(KEY_CONFIRM_BEFORE_STOP, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CONFIRM_BEFORE_STOP, value).apply()
+            _confirmBeforeStopFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(confirmBeforeStop = value) }
+        }
+
+    private val _confirmBeforeStopFlow = MutableStateFlow(confirmBeforeStop)
+    val confirmBeforeStopFlow: StateFlow<Boolean> = _confirmBeforeStopFlow.asStateFlow()
+
+    /** 是否将首页会话按工作区折叠为文件夹分组（与 Gateway / iOS / Web 漫游偏好对齐，默认开启） */
+    var groupByWorkspace: Boolean
+        get() = prefs.getBoolean(KEY_GROUP_BY_WORKSPACE, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_GROUP_BY_WORKSPACE, value).apply()
+            _groupByWorkspaceFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(groupByWorkspace = value) }
+        }
+
+    private val _groupByWorkspaceFlow = MutableStateFlow(groupByWorkspace)
+    val groupByWorkspaceFlow: StateFlow<Boolean> = _groupByWorkspaceFlow.asStateFlow()
+
+    // MARK: - Workbench Mode (工作台模式，严格仅作用于当前设备，默认全部关闭，不受远端 ui-prefs 覆盖)
+
+    /** 首页：工作区折叠分组与抽屉（设备本地，默认关闭） */
+    var groupConversationsByWorkspace: Boolean
+        get() = prefs.getBoolean(KEY_GROUP_CONVERSATIONS_BY_WORKSPACE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_GROUP_CONVERSATIONS_BY_WORKSPACE, value).apply()
+            _groupConversationsByWorkspaceFlow.value = value
+        }
+
+    private val _groupConversationsByWorkspaceFlow = MutableStateFlow(groupConversationsByWorkspace)
+    val groupConversationsByWorkspaceFlow: StateFlow<Boolean> = _groupConversationsByWorkspaceFlow.asStateFlow()
+
+    /** 首页：状态快捷筛选条（设备本地，默认关闭） */
+    var showHomeStatusFilterBar: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_HOME_STATUS_FILTER_BAR, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_HOME_STATUS_FILTER_BAR, value).apply()
+            _showHomeStatusFilterBarFlow.value = value
+        }
+
+    private val _showHomeStatusFilterBarFlow = MutableStateFlow(showHomeStatusFilterBar)
+    val showHomeStatusFilterBarFlow: StateFlow<Boolean> = _showHomeStatusFilterBarFlow.asStateFlow()
+
+    /** 首页：会话卡片 Git 分支标签（设备本地，默认关闭） */
+    var showConversationBranchBadge: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_CONVERSATION_BRANCH_BADGE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_CONVERSATION_BRANCH_BADGE, value).apply()
+            _showConversationBranchBadgeFlow.value = value
+        }
+
+    private val _showConversationBranchBadgeFlow = MutableStateFlow(showConversationBranchBadge)
+    val showConversationBranchBadgeFlow: StateFlow<Boolean> = _showConversationBranchBadgeFlow.asStateFlow()
+
+    /** 对话界面：右上角「概览」浮层（设备本地，默认关闭） */
+    var useFloatingOverviewHub: Boolean
+        get() = prefs.getBoolean(KEY_USE_FLOATING_OVERVIEW_HUB, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_USE_FLOATING_OVERVIEW_HUB, value).apply()
+            _useFloatingOverviewHubFlow.value = value
+        }
+
+    private val _useFloatingOverviewHubFlow = MutableStateFlow(useFloatingOverviewHub)
+    val useFloatingOverviewHubFlow: StateFlow<Boolean> = _useFloatingOverviewHubFlow.asStateFlow()
+
+    /** 对话界面：轻量气泡附件菜单（设备本地，默认关闭） */
+    var useGlassAttachmentPopover: Boolean
+        get() = prefs.getBoolean(KEY_USE_GLASS_ATTACHMENT_POPOVER, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_USE_GLASS_ATTACHMENT_POPOVER, value).apply()
+            _useGlassAttachmentPopoverFlow.value = value
+        }
+
+    private val _useGlassAttachmentPopoverFlow = MutableStateFlow(useGlassAttachmentPopover)
+    val useGlassAttachmentPopoverFlow: StateFlow<Boolean> = _useGlassAttachmentPopoverFlow.asStateFlow()
+
+    /** 是否有任意工作台模块开启 */
+    val isWorkbenchModeActive: Boolean
+        get() = groupConversationsByWorkspace ||
+            showHomeStatusFilterBar ||
+            showConversationBranchBadge ||
+            useFloatingOverviewHub ||
+            useGlassAttachmentPopover
+
+    /** 当前开启的工作台模块数量（0..5） */
+    val enabledWorkbenchModuleCount: Int
+        get() = listOf(
+            groupConversationsByWorkspace,
+            showHomeStatusFilterBar,
+            showConversationBranchBadge,
+            useFloatingOverviewHub,
+            useGlassAttachmentPopover
+        ).count { it }
+
+    /** 一键开启或关闭全部 5 个工作台模块（设备本地） */
+    fun setAllWorkbenchModulesEnabled(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_GROUP_CONVERSATIONS_BY_WORKSPACE, enabled)
+            .putBoolean(KEY_SHOW_HOME_STATUS_FILTER_BAR, enabled)
+            .putBoolean(KEY_SHOW_CONVERSATION_BRANCH_BADGE, enabled)
+            .putBoolean(KEY_USE_FLOATING_OVERVIEW_HUB, enabled)
+            .putBoolean(KEY_USE_GLASS_ATTACHMENT_POPOVER, enabled)
+            .apply()
+        _groupConversationsByWorkspaceFlow.value = enabled
+        _showHomeStatusFilterBarFlow.value = enabled
+        _showConversationBranchBadgeFlow.value = enabled
+        _useFloatingOverviewHubFlow.value = enabled
+        _useGlassAttachmentPopoverFlow.value = enabled
+    }
+
+    var cockpitEmailMasked: Boolean
+        get() = prefs.getBoolean(KEY_COCKPIT_EMAIL_MASKED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_COCKPIT_EMAIL_MASKED, value).apply()
+            _cockpitEmailMaskedFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(cockpitEmailMasked = value) }
+        }
+
+    private val _cockpitEmailMaskedFlow = MutableStateFlow(cockpitEmailMasked)
+    val cockpitEmailMaskedFlow: StateFlow<Boolean> = _cockpitEmailMaskedFlow.asStateFlow()
+
+    /** 首页会话列表排序方式："recent"（最近活跃，默认）或 "created"（创建时间，不因运行态跳动）。 */
+    var conversationSortOrder: String
+        get() = when (prefs.getString(KEY_CONVERSATION_SORT_ORDER, SORT_ORDER_RECENT)) {
+            SORT_ORDER_CREATED -> SORT_ORDER_CREATED
+            else -> SORT_ORDER_RECENT
+        }
+        set(value) {
+            val normalized = if (value == SORT_ORDER_CREATED) SORT_ORDER_CREATED else SORT_ORDER_RECENT
+            prefs.edit().putString(KEY_CONVERSATION_SORT_ORDER, normalized).apply()
+            _conversationSortOrderFlow.value = normalized
+        }
+
+    private val _conversationSortOrderFlow = MutableStateFlow(conversationSortOrder)
+    val conversationSortOrderFlow: StateFlow<String> = _conversationSortOrderFlow.asStateFlow()
+
+    init {
+        // H-2: If legacy plaintext preferences held credentials, migrate to securePrefs and purge from plaintext
+        val legacyToken = prefs.getString(KEY_DEVICE_TOKEN, null)
+        if (!legacyToken.isNullOrBlank()) {
+            securePrefs?.edit()?.putString(KEY_DEVICE_TOKEN, legacyToken)?.apply()
+            prefs.edit().remove(KEY_DEVICE_TOKEN).apply()
+        }
+        val legacyId = prefs.getString(KEY_DEVICE_ID, null)
+        if (!legacyId.isNullOrBlank()) {
+            securePrefs?.edit()?.putString(KEY_DEVICE_ID, legacyId)?.apply()
+            prefs.edit().remove(KEY_DEVICE_ID).apply()
+        }
+
+        // Purge legacy customServerUrl if it was erroneously populated with LAN or cloud/gateway URLs
+        val legacyCustom = prefs.getString(KEY_CUSTOM_URL, null)?.trim()?.trimEnd('/')
+        if (!legacyCustom.isNullOrBlank()) {
+            val lan = prefs.getString(KEY_LAN_URL, null)?.trim()?.trimEnd('/')
+            val cloud = prefs.getString(KEY_PRIMARY_CLOUD_URL, null)?.trim()?.trimEnd('/')
+            if (legacyCustom.equals(lan, ignoreCase = true) ||
+                (!cloud.isNullOrBlank() && legacyCustom.equals(cloud, ignoreCase = true)) ||
+                legacyCustom.endsWith(".mgy.jiuge.space", ignoreCase = true)) {
+                prefs.edit().remove(KEY_CUSTOM_URL).apply()
+            }
+        }
+        _gatewayPlatformFlow.value = gatewayPlatform
+        _gatewayBaseUrlFlow.value = gatewayBaseUrl
+        val savedLang = normalizeAppLanguage(prefs.getString(KEY_APP_LANGUAGE, "system"))
+        _appLanguageFlow.value = savedLang
+        com.antigravity.mobile.ui.util.L10n.setLanguagePreference(savedLang)
+    }
+
+    var gatewayPlatform: String?
+        get() {
+            val saved = prefs.getString(KEY_GATEWAY_PLATFORM, null)
+            if (!saved.isNullOrBlank()) return saved
+            // Heuristic fallback: check cached projects or conversations for Windows/Mac path clues
+            val projects = cachedProjectsJson
+            if (!projects.isNullOrBlank()) {
+                if (projects.contains(":\\\\") || projects.contains(":/") || projects.contains(":\\")) {
+                    return "windows"
+                } else if (projects.contains("/Users/")) {
+                    return "darwin"
+                } else if (projects.contains("/home/")) {
+                    return "linux"
+                }
+            }
+            return null
+        }
+        set(value) {
+            val clean = value?.trim()?.lowercase()
+            if (clean.isNullOrBlank()) {
+                prefs.edit().remove(KEY_GATEWAY_PLATFORM).apply()
+            } else {
+                val normalized = when (clean) {
+                    "darwin", "macos", "mac" -> "darwin"
+                    "windows", "win" -> "windows"
+                    "linux" -> "linux"
+                    else -> clean
+                }
+                prefs.edit().putString(KEY_GATEWAY_PLATFORM, normalized).apply()
+            }
+            _gatewayPlatformFlow.value = gatewayPlatform
+            notifyActiveProfileMutatedIfNeeded()
+        }
+
+    val gatewayPlatformDisplayName: String
+        get() = when (gatewayPlatform?.lowercase()) {
+            "windows", "win" -> "Windows 网关".loc
+            "darwin", "macos", "mac" -> "Mac 网关".loc
+            "linux" -> "Linux 网关".loc
+            else -> "电脑网关".loc
+        }
+
+    var gatewayBaseUrl: String?
+        get() = if (isDemoMode) DemoGateway.BASE_URL else prefs.getString(KEY_GATEWAY_URL, null)
+        set(value) {
+            val clean = value?.trimEnd('/')
+            if (!clean.isNullOrBlank() && !DemoGateway.isDemoBaseUrl(clean) && isDemoMode) {
+                isDemoMode = false
+                DemoGateway.isEnabled = false
+            }
+            prefs.edit().putString(KEY_GATEWAY_URL, clean).apply()
+            _gatewayBaseUrlFlow.value = clean
+            notifyActiveProfileMutatedIfNeeded()
+        }
+
+    var deviceToken: String?
+        get() {
+            if (memDeviceTokenLoaded) {
+                return memDeviceToken
+            }
+            val loaded = securePrefs?.getString(KEY_DEVICE_TOKEN, null)
+            memDeviceToken = loaded
+            memDeviceTokenLoaded = true
+            return loaded
+        }
+        set(value) {
+            val sp = securePrefs
+            if (sp != null) {
+                if (value != null) {
+                    sp.edit().putString(KEY_DEVICE_TOKEN, value).apply()
+                } else {
+                    sp.edit().remove(KEY_DEVICE_TOKEN).apply()
+                }
+                memDeviceToken = value
+                memDeviceTokenLoaded = true
+            } else {
+                Log.e("PreferencesManager", "Cannot store deviceToken: EncryptedSharedPreferences unavailable. Refusing plain storage.")
+            }
+        }
+
+    var deviceId: String?
+        get() = securePrefs?.getString(KEY_DEVICE_ID, null)
+        set(value) {
+            val sp = securePrefs
+            if (sp != null) {
+                if (value != null) {
+                    sp.edit().putString(KEY_DEVICE_ID, value).apply()
+                } else {
+                    sp.edit().remove(KEY_DEVICE_ID).apply()
+                }
+            } else {
+                Log.e("PreferencesManager", "Cannot store deviceId: EncryptedSharedPreferences unavailable.")
+            }
+        }
+
+    var e2eeKeyB64: String?
+        get() {
+            if (memE2eeKeyLoaded) {
+                return memE2eeKeyB64
+            }
+            val loaded = securePrefs?.getString(KEY_E2EE_KEY_B64, null)
+            memE2eeKeyB64 = loaded
+            memE2eeKeyLoaded = true
+            return loaded
+        }
+        set(value) {
+            val sp = securePrefs
+            if (sp != null) {
+                if (value != null) {
+                    sp.edit().putString(KEY_E2EE_KEY_B64, value).apply()
+                } else {
+                    sp.edit().remove(KEY_E2EE_KEY_B64).apply()
+                }
+                memE2eeKeyB64 = value
+                memE2eeKeyLoaded = true
+            } else {
+                Log.e("PreferencesManager", "Cannot store e2eeKeyB64: EncryptedSharedPreferences unavailable.")
+            }
+        }
+
+    private fun normalizeAppLanguage(raw: String?): String {
+        val clean = raw?.trim()?.replace('_', '-')?.lowercase(java.util.Locale.ROOT) ?: return "system"
+        return when {
+            clean.isEmpty() || clean == "system" -> "system"
+            clean == "en" || clean.startsWith("en-") -> "en"
+            clean == "ja" || clean.startsWith("ja-") -> "ja"
+            clean == "tr" || clean.startsWith("tr-") -> "tr"
+            clean == "zh-hant" || clean.startsWith("zh-hant-") || clean == "zh-tw" || clean == "zh-hk" || clean == "zh-mo" || clean == "hant" || clean == "traditional" -> "zh-Hant"
+            clean == "zh" || clean == "zh-cn" || clean.startsWith("zh-hans") || clean == "zh-sg" -> "zh"
+            else -> "system"
+        }
+    }
+
+    var appLanguage: String
+        get() = normalizeAppLanguage(prefs.getString(KEY_APP_LANGUAGE, "system"))
+        set(value) {
+            val normalized = normalizeAppLanguage(value)
+            if (normalized == "system") {
+                prefs.edit().remove(KEY_APP_LANGUAGE).apply()
+            } else {
+                prefs.edit().putString(KEY_APP_LANGUAGE, normalized).apply()
+            }
+            _appLanguageFlow.value = normalized
+            com.antigravity.mobile.ui.util.L10n.setLanguagePreference(normalized)
+            val wireLang = if (normalized == "zh") "zh-CN" else normalized
+            pushRoamingPref { it.updateUIPreferences(appLanguage = wireLang) }
+        }
+
+    var themeMode: String
+        get() {
+            val raw = prefs.getString(KEY_THEME_MODE, "system") ?: "system"
+            return if (raw == "nord") "dark" else raw
+        }
+        set(value) {
+            val normalized = if (value == "nord") "dark" else value
+            prefs.edit().putString(KEY_THEME_MODE, normalized).apply()
+            _themeModeFlow.value = normalized
+        }
+
+    var shareCardSkinId: String
+        get() = prefs.getString(KEY_SHARE_CARD_SKIN_ID, "auto") ?: "auto"
+        set(value) {
+            prefs.edit().putString(KEY_SHARE_CARD_SKIN_ID, value).apply()
+            pushRoamingPref { it.updateUIPreferences(shareCardSkinId = value) }
+        }
+
+    /** Token 历史页用户手动选择过的图表类型（空字符串表示自动按活跃天数决定） */
+    var tokenHistoryChartType: String
+        get() = prefs.getString(KEY_TOKEN_HISTORY_CHART_TYPE, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_TOKEN_HISTORY_CHART_TYPE, value).apply()
+        }
+
+    fun resolvedShareCardSkin(isSystemDark: Boolean): com.antigravity.mobile.ui.theme.ThemePreset {
+        val saved = shareCardSkinId
+        if (saved != "auto") {
+            com.antigravity.mobile.ui.theme.ThemePresetCatalog.curatedSkins
+                .firstOrNull { it.id == saved }
+                ?.let { return it }
+        }
+        val followDark = when (themeMode.lowercase()) {
+            "dark" -> true
+            "light" -> false
+            else -> isSystemDark
+        }
+        return if (followDark) {
+            com.antigravity.mobile.ui.theme.ThemePresetCatalog.defaultDark
+        } else {
+            com.antigravity.mobile.ui.theme.ThemePresetCatalog.defaultLight
+        }
+    }
+
+    var fontSizeScale: String
+        get() = prefs.getString(KEY_FONT_SIZE_SCALE, "standard") ?: "standard"
+        set(value) {
+            prefs.edit().putString(KEY_FONT_SIZE_SCALE, value).apply()
+            _fontSizeScaleFlow.value = value
+        }
+
+    private val _fontSizeScaleFlow = MutableStateFlow(fontSizeScale)
+    val fontSizeScaleFlow: StateFlow<String> = _fontSizeScaleFlow.asStateFlow()
+
+    /** 对话界面：展开工具执行详情（默认开启；关闭后收起为单行摘要） */
+    var showToolDetails: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_TOOL_DETAILS, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_TOOL_DETAILS, value).apply()
+            _showToolDetailsFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(showToolDetails = value) }
+        }
+
+    private val _showToolDetailsFlow = MutableStateFlow(showToolDetails)
+    val showToolDetailsFlow: StateFlow<Boolean> = _showToolDetailsFlow.asStateFlow()
+
+    /** 对话界面：完整展示底部运行任务辅助栏（默认开启；关闭后单行折叠并保留终止按钮） */
+    var showRunningTasksExpanded: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_RUNNING_TASKS_EXPANDED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_RUNNING_TASKS_EXPANDED, value).apply()
+            _showRunningTasksExpandedFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(showRunningTasksExpanded = value) }
+        }
+
+    private val _showRunningTasksExpandedFlow = MutableStateFlow(showRunningTasksExpanded)
+    val showRunningTasksExpandedFlow: StateFlow<Boolean> = _showRunningTasksExpandedFlow.asStateFlow()
+
+    /** 对话界面：顶栏常驻上下文胶囊（默认开启；关闭后仅在 ≥ 70% 或预警时显示） */
+    var showAlwaysContextMeter: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_ALWAYS_CONTEXT_METER, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_ALWAYS_CONTEXT_METER, value).apply()
+            _showAlwaysContextMeterFlow.value = value
+            pushRoamingPref { it.updateUIPreferences(showAlwaysContextMeter = value) }
+        }
+
+    private val _showAlwaysContextMeterFlow = MutableStateFlow(showAlwaysContextMeter)
+    val showAlwaysContextMeterFlow: StateFlow<Boolean> = _showAlwaysContextMeterFlow.asStateFlow()
+
+    private fun pushRoamingPref(call: suspend (ApiClient) -> Result<com.antigravity.mobile.data.model.RoamingUIPreferences>) {
+        if (isApplyingRemoteUIPrefs || !isPaired() || isDemoMode || DemoGateway.isEnabled) return
+        val client = ApiClient.defaultInstance ?: return
+        roamingSyncScope.launch {
+            call(client).onSuccess { resp ->
+                if (resp.updatedAtMs > lastRemoteUIPrefsUpdatedAtMs) {
+                    lastRemoteUIPrefsUpdatedAtMs = resp.updatedAtMs
+                }
+            }
+        }
+    }
+
+    suspend fun syncUIPreferencesFromGateway() {
+        if (!isPaired() || isDemoMode || DemoGateway.isEnabled) return
+        val client = ApiClient.defaultInstance ?: return
+        client.fetchUIPreferences().onSuccess { remote ->
+            if (remote.updatedAtMs == 0L) {
+                val wireLang = if (appLanguage == "zh") "zh-CN" else appLanguage
+                client.updateUIPreferences(
+                    showToolDetails = showToolDetails,
+                    showRunningTasksExpanded = showRunningTasksExpanded,
+                    showAlwaysContextMeter = showAlwaysContextMeter,
+                    newChatLaunchpadEnabled = newChatLaunchpadEnabled,
+                    weeklyPaceCursor = weeklyPaceCursorEnabled,
+                    modelPickerQuotaEnabled = modelPickerQuotaEnabled,
+                    modelPickerQuotaWindow = if (modelPickerQuotaWeekly) "weekly" else "5h",
+                    showInputBarPermissionChip = showInputBarPermissionChip,
+                    confirmBeforeStop = confirmBeforeStop,
+                    selectedQuotaBucket = selectedQuotaBucket.key,
+                    cockpitEmailMasked = cockpitEmailMasked,
+                    shareCardSkinId = shareCardSkinId,
+                    appLanguage = wireLang,
+                    ifUnsetOnly = true
+                ).onSuccess { seeded ->
+                    if (seeded.updatedAtMs > 0L) {
+                        if (seeded.updatedAtMs > lastRemoteUIPrefsUpdatedAtMs) {
+                            lastRemoteUIPrefsUpdatedAtMs = seeded.updatedAtMs
+                        }
+                        // Always reconcile against returned server snapshot so losing a first-seed race converges immediately.
+                        applyRemoteUIPreferences(seeded)
+                    }
+                }
+                return
+            }
+            if (remote.updatedAtMs <= lastRemoteUIPrefsUpdatedAtMs) return
+            lastRemoteUIPrefsUpdatedAtMs = remote.updatedAtMs
+            applyRemoteUIPreferences(remote)
+        }
+    }
+
+    private fun applyRemoteUIPreferences(remote: com.antigravity.mobile.data.model.RoamingUIPreferences) {
+        isApplyingRemoteUIPrefs = true
+        try {
+            if (showToolDetails != remote.showToolDetails) showToolDetails = remote.showToolDetails
+            if (showRunningTasksExpanded != remote.showRunningTasksExpanded) showRunningTasksExpanded = remote.showRunningTasksExpanded
+            if (showAlwaysContextMeter != remote.showAlwaysContextMeter) showAlwaysContextMeter = remote.showAlwaysContextMeter
+            if (newChatLaunchpadEnabled != remote.newChatLaunchpadEnabled) newChatLaunchpadEnabled = remote.newChatLaunchpadEnabled
+            if (weeklyPaceCursorEnabled != remote.weeklyPaceCursor) weeklyPaceCursorEnabled = remote.weeklyPaceCursor
+            if (modelPickerQuotaEnabled != remote.modelPickerQuotaEnabled) modelPickerQuotaEnabled = remote.modelPickerQuotaEnabled
+            val remoteWeekly = remote.modelPickerQuotaWindow.equals("weekly", ignoreCase = true)
+            if (modelPickerQuotaWeekly != remoteWeekly) modelPickerQuotaWeekly = remoteWeekly
+            if (showInputBarPermissionChip != remote.showInputBarPermissionChip) showInputBarPermissionChip = remote.showInputBarPermissionChip
+            remote.confirmBeforeStop?.let { if (confirmBeforeStop != it) confirmBeforeStop = it }
+            // Workbench Mode toggles (including groupConversationsByWorkspace) are strictly device-local
+            // and must never be overwritten by remote Desktop ui-prefs.
+            val bucket = QuotaBucketKind.fromKey(remote.selectedQuotaBucket)
+            if (selectedQuotaBucket != bucket) selectedQuotaBucket = bucket
+            if (cockpitEmailMasked != remote.cockpitEmailMasked) cockpitEmailMasked = remote.cockpitEmailMasked
+            if (remote.shareCardSkinId.isNotBlank() && shareCardSkinId != remote.shareCardSkinId) {
+                shareCardSkinId = remote.shareCardSkinId
+            }
+            val normLang = normalizeAppLanguage(remote.appLanguage)
+            if (appLanguage != normLang) {
+                appLanguage = normLang
+            }
+        } finally {
+            isApplyingRemoteUIPrefs = false
+        }
+    }
+
+    private fun legacyFavorite1Seed(): String {
+        val g = prefs.getString(KEY_DEFAULT_GEMINI_MODEL, null)?.takeIf { it.isNotBlank() } ?: ModelDefaults.FALLBACK_GEMINI
+        val c = prefs.getString(KEY_DEFAULT_CLAUDE_MODEL, null)?.takeIf { it.isNotBlank() } ?: ModelDefaults.FALLBACK_CLAUDE
+        val o = prefs.getString(KEY_DEFAULT_ORCHESTRATOR_MODEL, null)?.takeIf { it.isNotBlank() } ?: ModelDefaults.FALLBACK_ORCHESTRATOR
+        return when (prefs.getString(KEY_DEFAULT_NEW_SESSION_PROVIDER, "gemini")) {
+            "claude" -> c
+            "orchestrator" -> o
+            else -> g
+        }
+    }
+
+    private fun legacyFavorite2Seed(): String {
+        val g = prefs.getString(KEY_DEFAULT_GEMINI_MODEL, null)?.takeIf { it.isNotBlank() } ?: ModelDefaults.FALLBACK_GEMINI
+        val c = prefs.getString(KEY_DEFAULT_CLAUDE_MODEL, null)?.takeIf { it.isNotBlank() } ?: ModelDefaults.FALLBACK_CLAUDE
+        return if (legacyFavorite1Seed().equals(c, ignoreCase = true)) g else c
+    }
+
+    /** 「常用模型 1」（全模型全思考强度可选；进入新会话首选模型）。 */
+    var favoriteModel1: String
+        get() = prefs.getString(KEY_FAVORITE_MODEL_1, null)?.takeIf { it.isNotBlank() } ?: legacyFavorite1Seed()
+        set(value) {
+            val trimmed = value.trim()
+            prefs.edit().putString(KEY_FAVORITE_MODEL_1, trimmed).apply()
+            _favoriteModel1Flow.value = trimmed.ifBlank { ModelDefaults.FALLBACK_GEMINI }
+        }
+
+    private val _favoriteModel1Flow = MutableStateFlow(favoriteModel1)
+    val favoriteModel1Flow: StateFlow<String> = _favoriteModel1Flow.asStateFlow()
+
+    /** 「常用模型 2」（全模型全思考强度可选；单击胶囊与常用模型 1 快速切换）。 */
+    var favoriteModel2: String
+        get() = prefs.getString(KEY_FAVORITE_MODEL_2, null)?.takeIf { it.isNotBlank() } ?: legacyFavorite2Seed()
+        set(value) {
+            val trimmed = value.trim()
+            prefs.edit().putString(KEY_FAVORITE_MODEL_2, trimmed).apply()
+            _favoriteModel2Flow.value = trimmed.ifBlank { ModelDefaults.FALLBACK_CLAUDE }
+        }
+
+    private val _favoriteModel2Flow = MutableStateFlow(favoriteModel2)
+    val favoriteModel2Flow: StateFlow<String> = _favoriteModel2Flow.asStateFlow()
+
+    val defaultNewSessionModel: String
+        get() = favoriteModel1
+
+    val cachedModelCatalog: ModelsResponse?
+        get() {
+            val raw = prefs.getString(scopedKey(KEY_CACHED_MODEL_CATALOG), null) ?: return null
+            return runCatching { draftJson.decodeFromString<ModelsResponse>(raw) }.getOrNull()
+        }
+
+    private val _modelCatalogFlow = MutableStateFlow(cachedModelCatalog)
+    val modelCatalogFlow: StateFlow<ModelsResponse?> = _modelCatalogFlow.asStateFlow()
+
+    fun updateModelCatalog(catalog: ModelsResponse, allowAdoptRemote: Boolean = true) {
+        _modelCatalogFlow.value = catalog
+        runCatching { draftJson.encodeToString(catalog) }.getOrNull()?.let { encoded ->
+            prefs.edit().putString(scopedKey(KEY_CACHED_MODEL_CATALOG), encoded).apply()
+        }
+        if (!allowAdoptRemote) return
+        val remote = catalog.modelPreferences
+        val candidate1 = if (remote?.customized == true && remote.favoriteModel1.isNotBlank()) {
+            remote.favoriteModel1.trim()
+        } else {
+            favoriteModel1
+        }
+        val candidate2 = if (remote?.customized == true && remote.favoriteModel2.isNotBlank()) {
+            remote.favoriteModel2.trim()
+        } else {
+            favoriteModel2
+        }
+        val fav1 = ModelDefaults.validatedFavorite(
+            saved = candidate1,
+            fallback = ModelDefaults.FALLBACK_GEMINI,
+            avoid = null,
+            catalog = catalog
+        )
+        if (fav1 != favoriteModel1) favoriteModel1 = fav1
+        val fav2 = ModelDefaults.validatedFavorite(
+            saved = candidate2,
+            fallback = ModelDefaults.FALLBACK_CLAUDE,
+            avoid = fav1,
+            catalog = catalog
+        )
+        if (fav2 != favoriteModel2) favoriteModel2 = fav2
+    }
+
+    /** 升级过渡：网关尚无任何已保存常用模型，但本机已有用户自定义的首选/次选模型时返回 true，供一次性静默迁移（ifUnset）。 */
+    fun shouldSeedModelPreferencesToGateway(catalog: ModelsResponse): Boolean {
+        val remote = catalog.modelPreferences ?: return false
+        if (!catalog.live || remote.customized) return false
+        val default1 = catalog.defaults["gemini"] ?: ModelDefaults.FALLBACK_GEMINI
+        val default2 = catalog.defaults["claude"] ?: ModelDefaults.FALLBACK_CLAUDE
+        val cur1 = favoriteModel1
+        val cur2 = favoriteModel2
+        val isCustom1 = !cur1.equals(ModelDefaults.FALLBACK_GEMINI, ignoreCase = true) &&
+            !cur1.equals(default1, ignoreCase = true)
+        val isCustom2 = !cur2.equals(ModelDefaults.FALLBACK_CLAUDE, ignoreCase = true) &&
+            !cur2.equals(default2, ignoreCase = true)
+        return isCustom1 || isCustom2
+    }
+
+    fun updateDesktopActiveModel(model: String?, name: String? = null) {
+        val cleanModel = model?.takeIf { it.isNotBlank() } ?: return
+        val cleanName = name?.takeIf { it.isNotBlank() }
+        val current = _modelCatalogFlow.value ?: cachedModelCatalog
+        if (current != null &&
+            current.desktopActiveModel == cleanModel &&
+            (cleanName == null || current.desktopActiveModelName == cleanName)
+        ) {
+            return
+        }
+        val updated = (current ?: ModelsResponse()).copy(
+            desktopActiveModel = cleanModel,
+            desktopActiveModelName = cleanName ?: current?.desktopActiveModelName
+        )
+        _modelCatalogFlow.value = updated
+        runCatching { draftJson.encodeToString(updated) }.getOrNull()?.let { encoded ->
+            prefs.edit().putString(scopedKey(KEY_CACHED_MODEL_CATALOG), encoded).apply()
+        }
+    }
+
+    var enableLiveNotifications: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_NOTIFICATIONS, true)
+        set(value) = prefs.edit().putBoolean(KEY_LIVE_NOTIFICATIONS, value).apply()
+
+    // MARK: - Notification Sounds (通知提示音，与 iOS AppSettings 保持一致)
+
+    private fun normalizeSoundPref(raw: String?, fallback: String): String {
+        val clean = raw?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+        return when {
+            clean.isEmpty() -> fallback
+            clean == "none" -> "silence"
+            else -> clean
+        }
+    }
+
+    /** 任务完成提示音（默认 "glass"） */
+    var notificationCompleteSound: String
+        get() = normalizeSoundPref(prefs.getString(KEY_NOTIFICATION_COMPLETE_SOUND, DEFAULT_COMPLETE_SOUND), DEFAULT_COMPLETE_SOUND)
+        set(value) {
+            val normalized = normalizeSoundPref(value, DEFAULT_COMPLETE_SOUND)
+            prefs.edit().putString(KEY_NOTIFICATION_COMPLETE_SOUND, normalized).apply()
+            _notificationCompleteSoundFlow.value = normalized
+        }
+
+    private val _notificationCompleteSoundFlow = MutableStateFlow(notificationCompleteSound)
+    val notificationCompleteSoundFlow: StateFlow<String> = _notificationCompleteSoundFlow.asStateFlow()
+
+    /** 需要确认提示音（默认 "alarm"） */
+    var notificationActionSound: String
+        get() = normalizeSoundPref(prefs.getString(KEY_NOTIFICATION_ACTION_SOUND, DEFAULT_ACTION_SOUND), DEFAULT_ACTION_SOUND)
+        set(value) {
+            val normalized = normalizeSoundPref(value, DEFAULT_ACTION_SOUND)
+            prefs.edit().putString(KEY_NOTIFICATION_ACTION_SOUND, normalized).apply()
+            _notificationActionSoundFlow.value = normalized
+        }
+
+    private val _notificationActionSoundFlow = MutableStateFlow(notificationActionSound)
+    val notificationActionSoundFlow: StateFlow<String> = _notificationActionSoundFlow.asStateFlow()
+
+    /** 失败与异常提示音（默认 "suspense"） */
+    var notificationErrorSound: String
+        get() = normalizeSoundPref(prefs.getString(KEY_NOTIFICATION_ERROR_SOUND, DEFAULT_ERROR_SOUND), DEFAULT_ERROR_SOUND)
+        set(value) {
+            val normalized = normalizeSoundPref(value, DEFAULT_ERROR_SOUND)
+            prefs.edit().putString(KEY_NOTIFICATION_ERROR_SOUND, normalized).apply()
+            _notificationErrorSoundFlow.value = normalized
+        }
+
+    private val _notificationErrorSoundFlow = MutableStateFlow(notificationErrorSound)
+    val notificationErrorSoundFlow: StateFlow<String> = _notificationErrorSoundFlow.asStateFlow()
+
+    /** 恢复默认提示音（完成=glass，需确认=alarm，失败与异常=suspense） */
+    fun resetNotificationSoundsToDefault() {
+        prefs.edit()
+            .putString(KEY_NOTIFICATION_COMPLETE_SOUND, DEFAULT_COMPLETE_SOUND)
+            .putString(KEY_NOTIFICATION_ACTION_SOUND, DEFAULT_ACTION_SOUND)
+            .putString(KEY_NOTIFICATION_ERROR_SOUND, DEFAULT_ERROR_SOUND)
+            .apply()
+        _notificationCompleteSoundFlow.value = DEFAULT_COMPLETE_SOUND
+        _notificationActionSoundFlow.value = DEFAULT_ACTION_SOUND
+        _notificationErrorSoundFlow.value = DEFAULT_ERROR_SOUND
+    }
+
+    private val _liveActivitySummaryVisibilityFlow = MutableStateFlow(
+        prefs.getString(KEY_LIVE_ACTIVITY_SUMMARY_VISIBILITY, SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN)
+            ?: SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN
+    )
+    val liveActivitySummaryVisibilityFlow: StateFlow<String> = _liveActivitySummaryVisibilityFlow.asStateFlow()
+
+    var liveActivitySummaryVisibility: String
+        get() = prefs.getString(KEY_LIVE_ACTIVITY_SUMMARY_VISIBILITY, SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN)
+            ?: SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN
+        set(value) {
+            val normalized = when (value) {
+                SUMMARY_VISIBILITY_ALWAYS, SUMMARY_VISIBILITY_NEVER -> value
+                else -> SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN
+            }
+            prefs.edit().putString(KEY_LIVE_ACTIVITY_SUMMARY_VISIBILITY, normalized).apply()
+            _liveActivitySummaryVisibilityFlow.value = normalized
+        }
+
+    var enableVoiceMode: Boolean
+        get() = prefs.getBoolean(KEY_ENABLE_VOICE_MODE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_VOICE_MODE, value).apply()
+            _enableVoiceModeFlow.value = value
+        }
+
+    var fcmPushToken: String?
+        get() = prefs.getString(KEY_FCM_PUSH_TOKEN, null)
+        set(value) = prefs.edit().putString(KEY_FCM_PUSH_TOKEN, value?.trim()).apply()
+
+    var primaryCloudUrl: String?
+        get() {
+            val saved = prefs.getString(KEY_PRIMARY_CLOUD_URL, null)
+            if (!saved.isNullOrBlank()) return saved
+            val active = gatewayBaseUrl
+            if (!active.isNullOrBlank() && !ConnectionManager.isLanHost(ConnectionManager.extractHost(active))) {
+                return active
+            }
+            return null
+        }
+        set(value) {
+            prefs.edit().putString(KEY_PRIMARY_CLOUD_URL, value?.trimEnd('/')).apply()
+            notifyActiveProfileMutatedIfNeeded()
+        }
+
+    var lanServerUrl: String?
+        get() = prefs.getString(KEY_LAN_URL, null)
+        set(value) {
+            prefs.edit().putString(KEY_LAN_URL, normalizeUrl(value)).apply()
+            notifyActiveProfileMutatedIfNeeded()
+        }
+
+    var relayServerUrl: String?
+        get() = prefs.getString(KEY_RELAY_URL, null)
+        set(value) {
+            prefs.edit().putString(KEY_RELAY_URL, value?.trimEnd('/')).apply()
+            notifyActiveProfileMutatedIfNeeded()
+        }
+
+    var customServerUrl: String?
+        get() {
+            val saved = prefs.getString(KEY_CUSTOM_URL, null)?.trim()?.trimEnd('/')
+            if (saved.isNullOrBlank()) return null
+            val lan = prefs.getString(KEY_LAN_URL, null)?.trim()?.trimEnd('/')
+            val cloud = prefs.getString(KEY_PRIMARY_CLOUD_URL, null)?.trim()?.trimEnd('/')
+            if (saved.equals(lan, ignoreCase = true) ||
+                (!cloud.isNullOrBlank() && saved.equals(cloud, ignoreCase = true)) ||
+                saved.endsWith(".mgy.jiuge.space", ignoreCase = true)) {
+                prefs.edit().remove(KEY_CUSTOM_URL).apply()
+                return null
+            }
+            return saved
+        }
+        set(value) {
+            val clean = normalizeUrl(value)
+            val lan = prefs.getString(KEY_LAN_URL, null)?.trim()?.trimEnd('/')
+            val cloud = prefs.getString(KEY_PRIMARY_CLOUD_URL, null)?.trim()?.trimEnd('/')
+            if (clean.isNullOrBlank() || clean.equals(lan, ignoreCase = true) || clean.equals(cloud, ignoreCase = true)) {
+                prefs.edit().remove(KEY_CUSTOM_URL).apply()
+            } else {
+                prefs.edit().putString(KEY_CUSTOM_URL, clean).apply()
+            }
+            notifyActiveProfileMutatedIfNeeded()
+        }
+
+    var cachedProjectsJson: String?
+        get() = prefs.getString(scopedKey(KEY_CACHED_PROJECTS), null)
+        set(value) = prefs.edit().putString(scopedKey(KEY_CACHED_PROJECTS), value).apply()
+
+    var cachedConversationsJson: String?
+        get() = prefs.getString(scopedKey(KEY_CACHED_CONVERSATIONS), null)
+        set(value) = prefs.edit().putString(scopedKey(KEY_CACHED_CONVERSATIONS), value).apply()
+
+    var cachedDraftSessionsJson: String?
+        get() = prefs.getString(scopedKey(KEY_DRAFT_SESSIONS), null)
+        set(value) = prefs.edit().putString(scopedKey(KEY_DRAFT_SESSIONS), value).apply()
+
+    var cachedMcpServersJson: String?
+        get() = prefs.getString(scopedKey(KEY_CACHED_MCP_SERVERS), null)
+        set(value) = prefs.edit().putString(scopedKey(KEY_CACHED_MCP_SERVERS), value).apply()
+
+    var cachedSkillsJson: String?
+        get() = prefs.getString(scopedKey(KEY_CACHED_SKILLS), null)
+        set(value) = prefs.edit().putString(scopedKey(KEY_CACHED_SKILLS), value).apply()
+
+    fun loadCachedMcpServers(): List<McpServerState> {
+        memMcpServers?.let { if (it.isNotEmpty()) return it }
+        val raw = cachedMcpServersJson
+        if (!raw.isNullOrBlank()) {
+            try {
+                val list = draftJson.decodeFromString<List<McpServerState>>(raw)
+                if (list.isNotEmpty()) {
+                    memMcpServers = list
+                }
+                return list
+            } catch (e: Exception) {
+                Log.w("PreferencesManager", "Failed to decode cached MCP servers: ${e.message}")
+            }
+        }
+        return emptyList()
+    }
+
+    fun saveCachedMcpServers(list: List<McpServerState>) {
+        memMcpServers = list
+        try {
+            cachedMcpServersJson = draftJson.encodeToString(list)
+        } catch (e: Exception) {
+            Log.w("PreferencesManager", "Failed to encode cached MCP servers: ${e.message}")
+        }
+    }
+
+    fun loadCachedSkills(): List<SkillInfo> {
+        memSkills?.let { if (it.isNotEmpty()) return it }
+        val raw = cachedSkillsJson
+        if (!raw.isNullOrBlank()) {
+            try {
+                val list = draftJson.decodeFromString<List<SkillInfo>>(raw)
+                if (list.isNotEmpty()) {
+                    memSkills = list
+                }
+                return list
+            } catch (e: Exception) {
+                Log.w("PreferencesManager", "Failed to decode cached skills: ${e.message}")
+            }
+        }
+        return emptyList()
+    }
+
+    fun saveCachedSkills(list: List<SkillInfo>) {
+        memSkills = list
+        try {
+            cachedSkillsJson = draftJson.encodeToString(list)
+        } catch (e: Exception) {
+            Log.w("PreferencesManager", "Failed to encode cached skills: ${e.message}")
+        }
+    }
+
+    fun updateEndpoints(
+        lan: String? = null,
+        relay: String? = null,
+        custom: String? = null,
+        active: String? = null,
+        primaryCloud: String? = null
+    ) {
+        val editor = prefs.edit()
+        if (!lan.isNullOrBlank()) {
+            editor.putString(KEY_LAN_URL, lan.trimEnd('/'))
+        }
+        if (!relay.isNullOrBlank()) {
+            editor.putString(KEY_RELAY_URL, relay.trimEnd('/'))
+            editor.putString(KEY_PRIMARY_CLOUD_URL, relay.trimEnd('/'))
+        }
+        if (!primaryCloud.isNullOrBlank()) {
+            editor.putString(KEY_PRIMARY_CLOUD_URL, primaryCloud.trimEnd('/'))
+        }
+        if (!custom.isNullOrBlank()) {
+            val cleanCustom = custom.trimEnd('/')
+            val cleanLan = lan?.trimEnd('/') ?: prefs.getString(KEY_LAN_URL, null)?.trimEnd('/')
+            val cleanCloud = primaryCloud?.trimEnd('/') ?: prefs.getString(KEY_PRIMARY_CLOUD_URL, null)?.trimEnd('/')
+            if (!cleanCustom.equals(cleanLan, ignoreCase = true) && !cleanCustom.equals(cleanCloud, ignoreCase = true)) {
+                editor.putString(KEY_CUSTOM_URL, cleanCustom)
+            }
+        }
+        if (!active.isNullOrBlank()) {
+            val clean = active.trimEnd('/')
+            editor.putString(KEY_GATEWAY_URL, clean)
+            if (!ConnectionManager.isLanHost(ConnectionManager.extractHost(clean))) {
+                editor.putString(KEY_PRIMARY_CLOUD_URL, clean)
+            }
+        }
+        editor.apply()
+        notifyActiveProfileMutatedIfNeeded()
+    }
+
+    val candidateEndpoints: List<String>
+        get() = listOfNotNull(
+            lanServerUrl?.takeIf { it.isNotBlank() },
+            customServerUrl?.takeIf { it.isNotBlank() },
+            primaryCloudUrl?.takeIf { it.isNotBlank() },
+            gatewayBaseUrl?.takeIf { it.isNotBlank() }
+        ).distinct()
+
+    fun getEffectiveGatewayUrl(isCellular: Boolean, connectionManager: ConnectionManager? = null): String? {
+        if (isDemoMode) return DemoGateway.BASE_URL
+        val active = gatewayBaseUrl?.trim()?.trimEnd('/')
+        val lan = lanServerUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+        val custom = customServerUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+        val cloud = primaryCloudUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+
+        val isDirectWifi = if (connectionManager != null) connectionManager.isDirectWifi else !isCellular
+
+        if (!isDirectWifi) {
+            // Cellular / non-direct-Wi-Fi mode:
+            // - Plain cellular (no VPN): skip unverified RFC1918 LAN IPs to avoid connection timeouts.
+            // - Cellular + active VPN (e.g. Tailscale Subnet Router / WireGuard) or explicitly verified LAN
+            //   (e.g. travel router running Tailscale): allow LAN IPs ONLY after `/healthz` + `gateway_id`
+            //   confirmed reachability under the current path (cleared on any network change).
+            // - Tailscale virtual IPs (100.64/10, *.ts.net) and public hosts are allowed in any slot.
+            fun canUseOnCellular(url: String): Boolean {
+                if (!ConnectionManager.isLanHost(ConnectionManager.extractHost(url))) {
+                    return true
+                }
+                return connectionManager?.isVerifiedLanEndpoint(url) == true
+            }
+
+            if (!active.isNullOrBlank() && canUseOnCellular(active)) {
+                return active
+            }
+            if (custom != null && canUseOnCellular(custom)) {
+                return custom
+            }
+            if (lan != null && canUseOnCellular(lan)) {
+                return lan
+            }
+            if (cloud != null && canUseOnCellular(cloud)) {
+                return cloud
+            }
+            return if (!active.isNullOrBlank() && canUseOnCellular(active)) active else cloud
+        } else {
+            // When on Wi-Fi:
+            // Priority 1: Dynamic active/elected gateway (from ConnectionManager)
+            if (!active.isNullOrBlank()) {
+                val isLan = ConnectionManager.isLanHost(ConnectionManager.extractHost(active))
+                val isKnownUnhealthy = connectionManager?.isEndpointHealthy(active) == false
+                if (!isLan || !isKnownUnhealthy) {
+                    return active
+                }
+            }
+            // Priority 2: LAN (local direct connection for lowest latency, if not known unreachable)
+            if (lan != null && connectionManager?.isEndpointHealthy(lan) != false) {
+                return lan
+            }
+            // Priority 3: Custom
+            if (custom != null && connectionManager?.isEndpointHealthy(custom) != false) {
+                return custom
+            }
+            // Priority 4: Primary Cloud domain (Cloudflare HTTPS - ultimate fallback for external Wi-Fi)
+            if (cloud != null) {
+                return cloud
+            }
+            // Priority 5: Fallback to custom/lan/active
+            if (custom != null) {
+                return custom
+            }
+            if (lan != null) {
+                return lan
+            }
+        }
+        return active ?: cloud ?: lan
+    }
+
+    fun isPaired(): Boolean {
+        if (isDemoMode) return true
+        return (!gatewayBaseUrl.isNullOrBlank() || !primaryCloudUrl.isNullOrBlank()) && !deviceToken.isNullOrBlank()
+    }
+
+    fun getLastViewTime(cascadeId: String): Long {
+        return prefs.getLong(scopedKey(KEY_LAST_VIEW_PREFIX + cascadeId), 0L)
+    }
+
+    fun setLastViewTime(cascadeId: String, time: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong(scopedKey(KEY_LAST_VIEW_PREFIX + cascadeId), time).apply()
+    }
+
+    // MARK: - Draft Persistence
+    fun getDraftText(cascadeId: String): String {
+        return prefs.getString(scopedKey(KEY_DRAFT_TEXT_PREFIX + cascadeId), "") ?: ""
+    }
+
+    fun setDraftText(cascadeId: String, text: String) {
+        val k = scopedKey(KEY_DRAFT_TEXT_PREFIX + cascadeId)
+        if (text.isBlank()) {
+            prefs.edit().remove(k).apply()
+        } else {
+            prefs.edit().putString(k, text).apply()
+        }
+        if (cascadeId.startsWith("local_draft_")) {
+            val sessions = getLocalDraftSessions()
+            val target = sessions.find { it.id == cascadeId }
+            if (target != null) {
+                target.draftText = text
+                target.updatedAtEpochMs = System.currentTimeMillis()
+                saveLocalDraftSession(target)
+            }
+        }
+    }
+
+    fun clearDraftText(cascadeId: String) {
+        prefs.edit().remove(scopedKey(KEY_DRAFT_TEXT_PREFIX + cascadeId)).apply()
+    }
+
+    fun hasDraft(cascadeId: String): Boolean {
+        if (cascadeId.isBlank()) return false
+        return getDraftText(cascadeId).isNotBlank() || hasDraftImages(cascadeId) || hasDraftFiles(cascadeId)
+    }
+
+    // MARK: - Draft file attachments (documents / archives / source files)
+    private fun draftFilesKey(cascadeId: String) = scopedKey("draft_files_" + cascadeId.replace('/', '_').replace(':', '_'))
+
+    private fun draftFilesBaseDir(): java.io.File {
+        val ns = currentNamespace()
+        return if (ns.isEmpty()) {
+            java.io.File(appContext.filesDir, "draft_files")
+        } else {
+            java.io.File(appContext.filesDir, "draft_files/profiles/$ns")
+        }
+    }
+
+    private fun draftImagesBaseDir(): java.io.File {
+        val ns = currentNamespace()
+        return if (ns.isEmpty()) {
+            java.io.File(appContext.cacheDir, "draft_images")
+        } else {
+            java.io.File(appContext.cacheDir, "draft_images/profiles/$ns")
+        }
+    }
+
+    /** App-private directory holding local copies of files attached to a draft. */
+    fun draftFilesDir(cascadeId: String): java.io.File {
+        val safeKey = cascadeId.replace('/', '_').replace(':', '_')
+        return java.io.File(draftFilesBaseDir(), safeKey).apply { mkdirs() }
+    }
+
+    fun saveDraftFiles(cascadeId: String, files: List<com.antigravity.mobile.data.model.AttachmentFile>) {
+        if (cascadeId.isBlank()) return
+        try {
+            if (files.isEmpty()) {
+                prefs.edit().remove(draftFilesKey(cascadeId)).apply()
+            } else {
+                prefs.edit().putString(
+                    draftFilesKey(cascadeId),
+                    JsonConfig.instance.encodeToString(files)
+                ).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun loadDraftFiles(cascadeId: String): List<com.antigravity.mobile.data.model.AttachmentFile> {
+        if (cascadeId.isBlank()) return emptyList()
+        return try {
+            val raw = prefs.getString(draftFilesKey(cascadeId), null) ?: return emptyList()
+            JsonConfig.instance.decodeFromString<List<com.antigravity.mobile.data.model.AttachmentFile>>(raw)
+                .filter { it.isUploaded || (it.localPath.isNotBlank() && java.io.File(it.localPath).exists()) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun hasDraftFiles(cascadeId: String): Boolean = loadDraftFiles(cascadeId).isNotEmpty()
+
+    /** Removes the persisted metadata and the local copies of a draft's files. */
+    fun clearDraftFiles(cascadeId: String) {
+        if (cascadeId.isBlank()) return
+        try {
+            prefs.edit().remove(draftFilesKey(cascadeId)).apply()
+            val safeKey = cascadeId.replace('/', '_').replace(':', '_')
+            java.io.File(draftFilesBaseDir(), safeKey).deleteRecursively()
+        } catch (_: Exception) {}
+    }
+
+    fun getMemoryDraftImages(cascadeId: String): List<ByteArray>? {
+        if (cascadeId.isBlank()) return emptyList()
+        return memDraftImages.get(cascadeId)
+    }
+
+    fun saveDraftImages(cascadeId: String, images: List<ByteArray>) {
+        if (cascadeId.isBlank()) return
+        val snapshot = images.toList()
+        memDraftImages.put(cascadeId, snapshot)
+        if (snapshot.isEmpty()) {
+            clearDraftImageMetas(cascadeId)
+        }
+        val baseDir = draftImagesBaseDir()
+        val safeKey = cascadeId.replace('/', '_').replace(':', '_')
+        draftImageDiskExecutor.execute {
+            try {
+                val dir = java.io.File(baseDir, safeKey)
+                if (snapshot.isEmpty()) {
+                    if (dir.exists()) {
+                        dir.deleteRecursively()
+                    }
+                    return@execute
+                }
+                dir.mkdirs()
+                dir.listFiles()?.forEach { it.delete() }
+                snapshot.forEachIndexed { index, bytes ->
+                    val file = java.io.File(dir, "draft_${index}.png")
+                    file.writeBytes(bytes)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun loadDraftImages(cascadeId: String): List<ByteArray> {
+        if (cascadeId.isBlank()) return emptyList()
+        memDraftImages.get(cascadeId)?.let { return it }
+        return try {
+            val safeKey = cascadeId.replace('/', '_').replace(':', '_')
+            val dir = java.io.File(draftImagesBaseDir(), safeKey)
+            if (!dir.exists()) {
+                memDraftImages.put(cascadeId, emptyList())
+                return emptyList()
+            }
+            val files = dir.listFiles()?.sortedBy { it.name } ?: run {
+                memDraftImages.put(cascadeId, emptyList())
+                return emptyList()
+            }
+            val loaded = files.mapNotNull {
+                try { it.readBytes() } catch (_: Exception) { null }
+            }
+            memDraftImages.put(cascadeId, loaded)
+            loaded
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun clearDraftImages(cascadeId: String) {
+        if (cascadeId.isBlank()) return
+        // Store emptyList() in memory immediately so hasDraftImages/loadDraftImages never read
+        // stale on-disk files before the queued FIFO background deletion completes.
+        memDraftImages.put(cascadeId, emptyList())
+        clearDraftImageMetas(cascadeId)
+        val baseDir = draftImagesBaseDir()
+        val safeKey = cascadeId.replace('/', '_').replace(':', '_')
+        draftImageDiskExecutor.execute {
+            try {
+                val dir = java.io.File(baseDir, safeKey)
+                if (dir.exists()) {
+                    dir.deleteRecursively()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun draftImageMetasKey(cascadeId: String) =
+        scopedKey(KEY_DRAFT_IMAGE_METAS_PREFIX + cascadeId.replace('/', '_').replace(':', '_'))
+
+    fun saveDraftImageMetas(
+        cascadeId: String,
+        metas: List<com.antigravity.mobile.data.model.PersistedDraftImageMeta>
+    ) {
+        if (cascadeId.isBlank()) return
+        try {
+            if (metas.isEmpty()) {
+                prefs.edit().remove(draftImageMetasKey(cascadeId)).apply()
+            } else {
+                prefs.edit().putString(
+                    draftImageMetasKey(cascadeId),
+                    JsonConfig.instance.encodeToString(metas)
+                ).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun loadDraftImageMetas(cascadeId: String): List<com.antigravity.mobile.data.model.PersistedDraftImageMeta> {
+        if (cascadeId.isBlank()) return emptyList()
+        return try {
+            val raw = prefs.getString(draftImageMetasKey(cascadeId), null) ?: return emptyList()
+            JsonConfig.instance.decodeFromString<List<com.antigravity.mobile.data.model.PersistedDraftImageMeta>>(raw)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun clearDraftImageMetas(cascadeId: String) {
+        if (cascadeId.isBlank()) return
+        prefs.edit().remove(draftImageMetasKey(cascadeId)).apply()
+    }
+
+    /** Persistent client UUID for cross-device Roaming Drafts attribution & self-echo filtering. */
+    val draftSyncDeviceId: String
+        get() {
+            val existing = prefs.getString(KEY_DRAFT_SYNC_DEVICE_ID, null)?.trim()
+            if (!existing.isNullOrEmpty()) return existing
+            val created = java.util.UUID.randomUUID().toString()
+            prefs.edit().putString(KEY_DRAFT_SYNC_DEVICE_ID, created).apply()
+            return created
+        }
+
+    var draftSyncGlobalRev: Long
+        get() = prefs.getLong(scopedKey(KEY_DRAFT_SYNC_GLOBAL_REV), 0L)
+        set(value) {
+            prefs.edit().putLong(scopedKey(KEY_DRAFT_SYNC_GLOBAL_REV), value.coerceAtLeast(0L)).apply()
+        }
+
+    fun loadDraftScopeRevs(): Map<String, Long> {
+        val raw = prefs.getString(scopedKey(KEY_DRAFT_SCOPE_REVS), null) ?: return emptyMap()
+        return try {
+            draftJson.decodeFromString<Map<String, Long>>(raw)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveDraftScopeRevs(revs: Map<String, Long>) {
+        try {
+            val key = scopedKey(KEY_DRAFT_SCOPE_REVS)
+            if (revs.isEmpty()) {
+                prefs.edit().remove(key).apply()
+            } else {
+                prefs.edit().putString(key, draftJson.encodeToString(revs)).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun loadDraftRemovedAttachmentIds(): Map<String, List<String>> {
+        val raw = prefs.getString(scopedKey(KEY_DRAFT_REMOVED_ATTACHMENT_IDS), null) ?: return emptyMap()
+        return try {
+            draftJson.decodeFromString<Map<String, List<String>>>(raw)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveDraftRemovedAttachmentIds(map: Map<String, List<String>>) {
+        try {
+            val key = scopedKey(KEY_DRAFT_REMOVED_ATTACHMENT_IDS)
+            val cleaned = map.filterValues { it.isNotEmpty() }
+            if (cleaned.isEmpty()) {
+                prefs.edit().remove(key).apply()
+            } else {
+                prefs.edit().putString(key, draftJson.encodeToString(cleaned)).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun loadDraftRichTextByScope(): Map<String, com.antigravity.mobile.data.model.RoamingDraftRichText> {
+        val raw = prefs.getString(scopedKey(KEY_DRAFT_RICH_TEXT_BY_SCOPE), null) ?: return emptyMap()
+        return try {
+            draftJson.decodeFromString<Map<String, com.antigravity.mobile.data.model.RoamingDraftRichText>>(raw)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveDraftRichTextByScope(map: Map<String, com.antigravity.mobile.data.model.RoamingDraftRichText>) {
+        try {
+            val key = scopedKey(KEY_DRAFT_RICH_TEXT_BY_SCOPE)
+            if (map.isEmpty()) {
+                prefs.edit().remove(key).apply()
+            } else {
+                prefs.edit().putString(key, draftJson.encodeToString(map)).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun loadDraftKnownActiveScopes(): Set<String>? {
+        val key = scopedKey(KEY_DRAFT_KNOWN_ACTIVE_SCOPES)
+        if (!prefs.contains(key)) return null
+        val raw = prefs.getString(key, null) ?: return emptySet()
+        return try {
+            draftJson.decodeFromString<Set<String>>(raw)
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun saveDraftKnownActiveScopes(scopes: Set<String>) {
+        try {
+            val key = scopedKey(KEY_DRAFT_KNOWN_ACTIVE_SCOPES)
+            prefs.edit().putString(key, draftJson.encodeToString(scopes)).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun hasDraftImages(cascadeId: String): Boolean {
+        if (cascadeId.isBlank()) return false
+        memDraftImages.get(cascadeId)?.let { return it.isNotEmpty() }
+        return try {
+            val safeKey = cascadeId.replace('/', '_').replace(':', '_')
+            val dir = java.io.File(draftImagesBaseDir(), safeKey)
+            dir.exists() && (dir.listFiles()?.isNotEmpty() == true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getLocalDraftSessions(): List<LocalDraftSession> {
+        val jsonStr = cachedDraftSessionsJson ?: return emptyList()
+        return try {
+            draftJson.decodeFromString<List<LocalDraftSession>>(jsonStr)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveLocalDraftSessions(sessions: List<LocalDraftSession>) {
+        try {
+            cachedDraftSessionsJson = draftJson.encodeToString(sessions)
+        } catch (e: Exception) {
+            Log.w("PreferencesManager", "Failed to save draft sessions: ${e.message}")
+        }
+    }
+
+    fun createLocalDraftSession(
+        project: ProjectItem,
+        draftText: String = "",
+        draftSlashCommands: List<com.antigravity.mobile.data.model.SlashCommandOption> = emptyList()
+    ): LocalDraftSession {
+        val session = LocalDraftSession(
+            id = "local_draft_${java.util.UUID.randomUUID()}",
+            project = project,
+            draftText = draftText,
+            draftSlashCommands = draftSlashCommands
+        )
+        val current = getLocalDraftSessions().filter { it.id != session.id }
+        saveLocalDraftSessions(listOf(session) + current)
+        if (draftText.isNotEmpty()) {
+            setDraftText(session.id, draftText)
+        }
+        return session
+    }
+
+    fun getLocalDraftSession(id: String): LocalDraftSession? {
+        val session = getLocalDraftSessions().find { it.id == id } ?: return null
+        val text = getDraftText(id).ifBlank { session.draftText }
+        return session.copy(draftText = text)
+    }
+
+    fun saveLocalDraftSession(session: LocalDraftSession) {
+        val currentList = getLocalDraftSessions().filter { it.id != session.id }
+        saveLocalDraftSessions(listOf(session) + currentList)
+    }
+
+    fun deleteLocalDraftSession(id: String) {
+        val currentList = getLocalDraftSessions().filter { it.id != id }
+        saveLocalDraftSessions(currentList)
+        clearDraftText(id)
+        clearDraftImages(id)
+        clearDraftFiles(id)
+    }
+
+    fun loadLocalDraftConversations(): List<ConversationItem> {
+        val sessions = getLocalDraftSessions()
+        return sessions.mapNotNull { session ->
+            val text = getDraftText(session.id).ifBlank { session.draftText }
+            val hasImages = hasDraftImages(session.id)
+            val hasFiles = hasDraftFiles(session.id)
+            val hasSlashCommands = session.draftSlashCommands.isNotEmpty()
+            if (text.isBlank() && !hasImages && !hasFiles && !hasSlashCommands) return@mapNotNull null
+            session.copy(draftText = text).toConversationItem(
+                hasImages = hasImages,
+                isPinned = isPinned(session.id),
+                hasFiles = hasFiles
+            )
+        }.sortedByDescending { it.lastModifiedEpochMs }
+    }
+
+    // MARK: - Deletion Tombstone Persistence (TTL 10 min, aligned with iOS CacheManager)
+
+    private fun loadDeletedConversationsMap(): Map<String, Long> {
+        memDeletedConversations?.let { return it }
+        val raw = prefs.getString(scopedKey(KEY_DELETED_CONVERSATIONS), null)
+        val parsed: Map<String, Long> = if (raw.isNullOrBlank()) {
+            emptyMap()
+        } else {
+            try {
+                draftJson.decodeFromString<Map<String, Long>>(raw)
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+        memDeletedConversations = parsed
+        return parsed
+    }
+
+    fun recordDeletedConversation(cascadeId: String) {
+        if (cascadeId.isBlank()) return
+        val now = System.currentTimeMillis()
+        val map = loadDeletedConversationsMap().toMutableMap()
+        map[cascadeId] = now
+        val cleaned = map.filter { now - it.value < deletedTombstoneTTL }
+        memDeletedConversations = cleaned
+        prefs.edit().putString(scopedKey(KEY_DELETED_CONVERSATIONS), draftJson.encodeToString(cleaned)).apply()
+
+        val pinned = getPinnedConversationIds()
+        if (pinned.contains(cascadeId)) {
+            val updated = pinned.toMutableSet()
+            updated.remove(cascadeId)
+            prefs.edit().putStringSet(scopedKey(KEY_PINNED_CONVERSATIONS), updated).apply()
+        }
+    }
+
+    fun getWorkspaceNote(key: String): String? {
+        if (key.isBlank()) return null
+        return prefs.getString(scopedKey("$KEY_WS_NOTE_PREFIX$key"), null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun setWorkspaceNote(key: String, note: String?) {
+        if (key.isBlank()) return
+        val trimmed = note?.trim().orEmpty()
+        val k = scopedKey("$KEY_WS_NOTE_PREFIX$key")
+        if (trimmed.isEmpty()) prefs.edit().remove(k).apply()
+        else prefs.edit().putString(k, trimmed).apply()
+    }
+
+    fun getPinnedConversationIds(): Set<String> {
+        return prefs.getStringSet(scopedKey(KEY_PINNED_CONVERSATIONS), emptySet()) ?: emptySet()
+    }
+
+    fun isPinned(cascadeId: String): Boolean {
+        if (cascadeId.isBlank()) return false
+        return getPinnedConversationIds().contains(cascadeId)
+    }
+
+    fun setPinned(cascadeId: String, pinned: Boolean) {
+        if (cascadeId.isBlank()) return
+        val current = getPinnedConversationIds().toMutableSet()
+        val changed = if (pinned) current.add(cascadeId) else current.remove(cascadeId)
+        if (changed) {
+            prefs.edit().putStringSet(scopedKey(KEY_PINNED_CONVERSATIONS), current).apply()
+        }
+    }
+
+    fun togglePin(cascadeId: String): Boolean {
+        if (cascadeId.isBlank()) return false
+        val current = getPinnedConversationIds().toMutableSet()
+        val willPin = !current.contains(cascadeId)
+        if (willPin) {
+            current.add(cascadeId)
+        } else {
+            current.remove(cascadeId)
+        }
+        prefs.edit().putStringSet(scopedKey(KEY_PINNED_CONVERSATIONS), current).apply()
+        return willPin
+    }
+
+    fun isDeletedConversation(cascadeId: String): Boolean {
+        if (cascadeId.isBlank()) return false
+        val now = System.currentTimeMillis()
+        val map = loadDeletedConversationsMap()
+        val ts = map[cascadeId] ?: return false
+        return now - ts < deletedTombstoneTTL
+    }
+
+    fun purgeExpiredTombstones() {
+        val now = System.currentTimeMillis()
+        val map = loadDeletedConversationsMap()
+        if (map.isEmpty()) return
+        val cleaned = map.filter { now - it.value < deletedTombstoneTTL }
+        if (cleaned.size != map.size) {
+            memDeletedConversations = cleaned
+            prefs.edit().putString(scopedKey(KEY_DELETED_CONVERSATIONS), draftJson.encodeToString(cleaned)).apply()
+        }
+    }
+
+    fun clear() {
+        val keptVoiceTroubleshootShown = hasShownVoiceTroubleshootBubble
+        val keptDraftSyncDeviceId = prefs.getString(KEY_DRAFT_SYNC_DEVICE_ID, null)
+        securePrefs?.edit()?.clear()?.apply()
+        prefs.edit().clear().apply()
+        if (keptVoiceTroubleshootShown || !keptDraftSyncDeviceId.isNullOrBlank()) {
+            val editor = prefs.edit()
+            if (keptVoiceTroubleshootShown) {
+                editor.putBoolean(KEY_VOICE_TROUBLESHOOT_BUBBLE_SHOWN, true)
+            }
+            if (!keptDraftSyncDeviceId.isNullOrBlank()) {
+                editor.putString(KEY_DRAFT_SYNC_DEVICE_ID, keptDraftSyncDeviceId)
+            }
+            editor.apply()
+        }
+        memDeviceToken = null
+        memDeviceTokenLoaded = false
+        memE2eeKeyB64 = null
+        memE2eeKeyLoaded = false
+        memDeletedConversations = null
+        memMcpServers = null
+        memSkills = null
+        lastRemoteUIPrefsUpdatedAtMs = 0L
+        _appLanguageFlow.value = "system"
+        com.antigravity.mobile.ui.util.L10n.setLanguagePreference("system")
+        _themeModeFlow.value = "system"
+        _fontSizeScaleFlow.value = "standard"
+        _enableVoiceModeFlow.value = false
+        _showToolDetailsFlow.value = true
+        _showRunningTasksExpandedFlow.value = true
+        _showAlwaysContextMeterFlow.value = true
+        _newChatLaunchpadEnabledFlow.value = true
+        _weeklyPaceCursorFlow.value = true
+        _modelPickerQuotaEnabledFlow.value = true
+        ModelPickerQuotaCache.enabled.value = true
+        ModelPickerQuotaCache.weekly.value = false
+        _selectedQuotaBucketFlow.value = QuotaBucketKind.GEMINI_5H
+        _cockpitEmailMaskedFlow.value = false
+        _showInputBarPermissionChipFlow.value = false
+        _confirmBeforeStopFlow.value = false
+        _groupByWorkspaceFlow.value = true
+        _groupConversationsByWorkspaceFlow.value = false
+        _showHomeStatusFilterBarFlow.value = false
+        _showConversationBranchBadgeFlow.value = false
+        _useFloatingOverviewHubFlow.value = false
+        _useGlassAttachmentPopoverFlow.value = false
+        _notificationCompleteSoundFlow.value = DEFAULT_COMPLETE_SOUND
+        _notificationActionSoundFlow.value = DEFAULT_ACTION_SOUND
+        _notificationErrorSoundFlow.value = DEFAULT_ERROR_SOUND
+        _liveActivitySummaryVisibilityFlow.value = SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN
+        _conversationSortOrderFlow.value = SORT_ORDER_RECENT
+        _gatewayPlatformFlow.value = null
+        _gatewayBaseUrlFlow.value = null
+        _isDemoModeFlow.value = false
+        DemoGateway.isEnabled = false
+        _modelCatalogFlow.value = null
+        _favoriteModel1Flow.value = ModelDefaults.FALLBACK_GEMINI
+        _favoriteModel2Flow.value = ModelDefaults.FALLBACK_CLAUDE
+    }
+
+    companion object {
+        fun normalizeUrl(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.isBlank()) return null
+            val schemeIdx = trimmed.indexOf("://")
+            if (schemeIdx >= 0) {
+                val scheme = trimmed.substring(0, schemeIdx).lowercase()
+                if (scheme != "http" && scheme != "https") return null
+                return "$scheme://${trimmed.substring(schemeIdx + 3)}"
+            }
+            val host = ConnectionManager.extractHost(trimmed)
+            val scheme = if (ConnectionManager.isPrivateOrTailscaleHost(host)) "http://" else "https://"
+            val authority = if (!trimmed.startsWith("[") && trimmed.count { it == ':' } >= 2) {
+                "[$trimmed]"
+            } else {
+                trimmed
+            }
+            return "$scheme$authority"
+        }
+
+        fun bodyScaleFactor(scale: String): Float = when (scale) {
+            "compact" -> 0.90f
+            "comfortable" -> 1.15f
+            else -> 1.0f
+        }
+
+        fun codeScaleFactor(scale: String): Float = when (scale) {
+            "compact" -> 0.88f
+            "comfortable" -> 1.12f
+            else -> 1.0f
+        }
+
+        @Volatile
+        private var memDeviceTokenLoaded: Boolean = false
+        @Volatile
+        private var memDeviceToken: String? = null
+        @Volatile
+        private var memE2eeKeyLoaded: Boolean = false
+        @Volatile
+        private var memE2eeKeyB64: String? = null
+        @Volatile
+        private var memDeletedConversations: Map<String, Long>? = null
+        @Volatile
+        private var memMcpServers: List<McpServerState>? = null
+        @Volatile
+        private var memSkills: List<SkillInfo>? = null
+
+        private const val KEY_GATEWAY_PLATFORM = "gateway_platform"
+        private const val KEY_GATEWAY_URL = "gateway_base_url"
+        private const val KEY_PRIMARY_CLOUD_URL = "primary_cloud_url"
+        private const val KEY_DEVICE_TOKEN = "device_token"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_E2EE_KEY_B64 = "e2ee_key_b64"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_APP_LANGUAGE = "app_language"
+        private const val KEY_SHARE_CARD_SKIN_ID = "share_card_skin_id"
+        private const val KEY_TOKEN_HISTORY_CHART_TYPE = "token_history_chart_type"
+        private const val KEY_FONT_SIZE_SCALE = "font_size_scale"
+        private const val KEY_KNOWLEDGE_MODE = "knowledge_mode_enabled"
+        private const val KEY_COMPACT_COLLAPSE_TOOLS = "compact_collapse_tools"
+        private const val KEY_COMPACT_COLLAPSE_TASKS = "compact_collapse_tasks"
+        private const val KEY_COMPACT_HIDE_HEALTHY_CONTEXT = "compact_hide_healthy_context"
+        private const val KEY_SHOW_TOOL_DETAILS = "show_tool_details"
+        private const val KEY_SHOW_RUNNING_TASKS_EXPANDED = "show_running_tasks_expanded"
+        private const val KEY_SHOW_ALWAYS_CONTEXT_METER = "show_always_context_meter"
+        private const val KEY_DISPLAY_OPTIONS_MIGRATED_V1 = "display_options_migrated_v1"
+        private const val KEY_NEW_CHAT_LAUNCHPAD_ENABLED = "new_chat_launchpad_enabled"
+        private const val KEY_SHOW_INPUT_BAR_PERMISSION_CHIP = "show_input_bar_permission_chip"
+        private const val KEY_CONFIRM_BEFORE_STOP = "confirm_before_stop"
+        private const val KEY_GROUP_BY_WORKSPACE = "group_by_workspace"
+        const val KEY_GROUP_CONVERSATIONS_BY_WORKSPACE = "group_conversations_by_workspace"
+        const val KEY_SHOW_HOME_STATUS_FILTER_BAR = "show_home_status_filter_bar"
+        const val KEY_SHOW_CONVERSATION_BRANCH_BADGE = "show_conversation_branch_badge"
+        const val KEY_USE_FLOATING_OVERVIEW_HUB = "use_floating_overview_hub"
+        const val KEY_USE_GLASS_ATTACHMENT_POPOVER = "use_glass_attachment_popover"
+        private const val KEY_FAVORITE_MODEL_1 = "favorite_model_1"
+        private const val KEY_FAVORITE_MODEL_2 = "favorite_model_2"
+        private const val KEY_DEFAULT_GEMINI_MODEL = "default_gemini_model"
+        private const val KEY_DEFAULT_CLAUDE_MODEL = "default_claude_model"
+        private const val KEY_DEFAULT_ORCHESTRATOR_MODEL = "default_orchestrator_model"
+        private const val KEY_DEFAULT_NEW_SESSION_PROVIDER = "default_new_session_provider"
+        private const val KEY_LIVE_NOTIFICATIONS = "live_notifications"
+        const val KEY_NOTIFICATION_COMPLETE_SOUND = "notification_complete_sound"
+        const val KEY_NOTIFICATION_ACTION_SOUND = "notification_action_sound"
+        const val KEY_NOTIFICATION_ERROR_SOUND = "notification_error_sound"
+        const val DEFAULT_COMPLETE_SOUND = "glass"
+        const val DEFAULT_ACTION_SOUND = "alarm"
+        const val DEFAULT_ERROR_SOUND = "suspense"
+        private const val KEY_LIVE_ACTIVITY_SUMMARY_VISIBILITY = "live_activity_summary_visibility"
+        const val SUMMARY_VISIBILITY_ALWAYS = "always"
+        const val SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN = "lockScreenHidden"
+        const val SUMMARY_VISIBILITY_NEVER = "never"
+        private const val KEY_ENABLE_VOICE_MODE = "enable_voice_mode"
+        private const val KEY_VOICE_TROUBLESHOOT_BUBBLE_SHOWN = "voice_troubleshoot_bubble_shown"
+        private const val KEY_WEEKLY_PACE_CURSOR = "weekly_pace_cursor"
+        private const val KEY_MODEL_PICKER_QUOTA_ENABLED = "model_picker_quota_enabled"
+        private const val KEY_MODEL_PICKER_QUOTA_WEEKLY = "model_picker_quota_weekly"
+        const val SORT_ORDER_RECENT = "recent"
+        const val SORT_ORDER_CREATED = "created"
+
+        private const val KEY_SELECTED_QUOTA_BUCKET = "selected_quota_bucket"
+        private const val KEY_COCKPIT_EMAIL_MASKED = "cockpit_email_masked"
+        private const val KEY_CONVERSATION_SORT_ORDER = "conversation_sort_order"
+        private const val KEY_FCM_PUSH_TOKEN = "fcm_push_token"
+        private const val KEY_LAN_URL = "lan_server_url"
+        private const val KEY_RELAY_URL = "relay_server_url"
+        private const val KEY_CUSTOM_URL = "custom_server_url"
+        private const val KEY_LAST_VIEW_PREFIX = "ag_last_view_"
+        private const val KEY_DRAFT_TEXT_PREFIX = "ag_draft_text_"
+        private const val KEY_DRAFT_IMAGE_METAS_PREFIX = "draft_image_metas_"
+        private const val KEY_DRAFT_SYNC_DEVICE_ID = "draft_sync_device_id"
+        private const val KEY_DRAFT_SYNC_GLOBAL_REV = "draft_sync_global_rev"
+        private const val KEY_DRAFT_SCOPE_REVS = "draft_sync_scope_revs_json"
+        private const val KEY_DRAFT_REMOVED_ATTACHMENT_IDS = "draft_sync_removed_attachments_json"
+        private const val KEY_DRAFT_RICH_TEXT_BY_SCOPE = "draft_sync_rich_text_json"
+        private const val KEY_DRAFT_KNOWN_ACTIVE_SCOPES = "draft_sync_known_active_scopes_json"
+        private const val KEY_CACHED_PROJECTS = "cached_projects_json"
+        private const val KEY_CACHED_CONVERSATIONS = "cached_conversations_json"
+        private const val KEY_DRAFT_SESSIONS = "cached_draft_sessions_json"
+        private const val KEY_CACHED_MCP_SERVERS = "cached_mcp_servers_json"
+        private const val KEY_CACHED_SKILLS = "cached_skills_json"
+        private const val KEY_CACHED_MODEL_CATALOG = "cached_model_catalog_json"
+        private const val KEY_DELETED_CONVERSATIONS = "ag_deleted_conversations"
+        private const val KEY_PINNED_CONVERSATIONS = "ag_pinned_conversations"
+        private const val KEY_WS_NOTE_PREFIX = "p3_ws_note_"
+        private const val KEY_GATEWAY_PROFILES_V1 = "antigravity_gateway_profiles_v1"
+        private const val KEY_ACTIVE_GATEWAY_PROFILE_ID_V1 = "antigravity_active_gateway_profile_id_v1"
+        private const val KEY_IS_DEMO_MODE = "is_demo_mode"
+    }
+}

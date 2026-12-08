@@ -1,0 +1,371 @@
+import SwiftUI
+import PhotosUI
+import AVFoundation
+import CryptoKit
+
+// MARK: - Markdown Viewer Sheet (Implementation Plan & Markdown Artifacts)
+public struct MarkdownViewerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    public let data: MarkdownFileViewerData
+    public let cascadeId: String?
+    public let onDismiss: (() -> Void)?
+    public let onProceed: (() -> Void)?
+    public let onRetry: (() -> Void)?
+    public let onRefresh: (() -> Void)?
+    
+    @State private var previewImage: IdentifiableImage? = nil
+    @State private var isShowingDocumentPicker: Bool = false
+    @State private var toastSuccessMessage: String? = nil
+    @State private var previewQuickLookURL: URL? = nil
+    @State private var previewQuickLookTitle: String = ""
+    @State private var artifactSnapshots: [ArtifactSnapshotItem] = []
+    @State private var selectedSnapshot: ArtifactSnapshotItem? = nil
+    @State private var showSnapshotsSheet: Bool = false
+    @State private var translatedMarkdown: String? = nil
+    @State private var isTranslatingMarkdown: Bool = false
+    @State private var showOriginalMarkdown: Bool = false
+    
+    public init(
+        data: MarkdownFileViewerData,
+        cascadeId: String? = nil,
+        onDismiss: (() -> Void)? = nil,
+        onProceed: (() -> Void)? = nil,
+        onRetry: (() -> Void)? = nil,
+        onRefresh: (() -> Void)? = nil
+    ) {
+        self.data = data
+        self.cascadeId = cascadeId
+        self.onDismiss = onDismiss
+        self.onProceed = onProceed
+        self.onRetry = onRetry
+        self.onRefresh = onRefresh
+    }
+    
+    private var activeRawMarkdown: String {
+        selectedSnapshot?.content ?? data.content
+    }
+
+    private var hasMarkdownTranslation: Bool {
+        guard AIAssistManager.shared.isAnyContentTranslateActive else { return false }
+        return translatedMarkdown != nil
+            || AIAssistManager.shared.cachedMarkdownProseTranslation(activeRawMarkdown) != nil
+    }
+
+    private var displayedMarkdown: String {
+        guard !showOriginalMarkdown, AIAssistManager.shared.isAnyContentTranslateActive else {
+            return activeRawMarkdown
+        }
+        if let tr = translatedMarkdown, !tr.isEmpty {
+            return tr
+        }
+        if let cached = AIAssistManager.shared.cachedMarkdownProseTranslation(activeRawMarkdown) {
+            return cached
+        }
+        return activeRawMarkdown
+    }
+
+    private var shareURL: URL? {
+        if let fileURL = data.cachedFileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+            return fileURL
+        }
+        guard !data.content.isEmpty else { return nil }
+        let baseName = data.title.isEmpty ? "document" : data.title
+        let safeName = baseName.replacingOccurrences(of: "/", with: "_")
+        let fileName = safeName.hasSuffix(".md") ? safeName : "\(safeName).md"
+        let uriKey = data.uri.isEmpty ? data.id : data.uri
+        let digest = SHA256.hash(data: Data(uriKey.utf8))
+        let hashPrefix = digest.compactMap { String(format: "%02x", $0) }.prefix(8).joined()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("md-share-\(hashPrefix)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let tempURL = tempDir.appendingPathComponent(fileName)
+        try? data.content.write(to: tempURL, atomically: true, encoding: .utf8)
+        return tempURL
+    }
+    
+    public var body: some View {
+        NavigationStack {
+            ZStack(alignment: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        // Main Markdown Content Body
+                        if data.isLoading {
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                    .scaleEffect(1.1)
+                                Text("正在从电脑端拉取文档...")
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 240)
+                        } else if let err = data.errorMessage {
+                            VStack(spacing: 12) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 32))
+                                    .foregroundColor(.orange)
+                                Text(err)
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                                if let retry = onRetry {
+                                    Button("重新加载", action: retry)
+                                        .buttonStyle(.borderedProminent)
+                                        .padding(.top, 4)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 240)
+                        } else if data.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "doc.text")
+                                    .font(.system(size: 32))
+                                    .foregroundColor(.secondary)
+                                Text("文档内容为空")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                        } else {
+                            if let snap = selectedSnapshot {
+                                HStack(spacing: 8) {
+                                    Label("正在预览历史版本 v\(snap.index)", systemImage: "clock.arrow.circlepath")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(.indigo)
+                                    Spacer()
+                                    Button("返回最新") { selectedSnapshot = nil }
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.indigo.opacity(0.1))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            MarkdownContentView(content: displayedMarkdown, onImageTap: { url in
+                                previewImage = IdentifiableImage(url: url)
+                            })
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, data.canProceed ? 90 : 32)
+                }
+                
+                // Bottom Fixed Proceed Bar (when planning mode artifact needs approval)
+                if data.canProceed {
+                    VStack(spacing: 0) {
+                        Divider()
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("方案查阅完毕")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.secondary)
+                                Text("点击立即进入自动化执行")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(.primary)
+                            }
+                            
+                            Spacer()
+                            
+                            Button(action: {
+                                onProceed?()
+                            }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 12, weight: .bold))
+                                    Text(AppUILanguage.current == .en ? "Proceed" : String(localized: "确认执行"))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(Color.blue)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .shadow(color: Color.blue.opacity(0.35), radius: 5, x: 0, y: 2.5)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color(uiColor: .systemBackground).opacity(0.95))
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .navigationTitle(data.title.isEmpty ? String(localized: "文档详情") : data.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        if shareURL != nil {
+                            isShowingDocumentPicker = true
+                        }
+                    }) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 16, weight: .semibold))
+                    }
+                    .disabled(shareURL == nil)
+                    .accessibilityLabel("存储到“文件”")
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if isTranslatingMarkdown && !hasMarkdownTranslation {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if hasMarkdownTranslation {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showOriginalMarkdown.toggle()
+                        } label: {
+                            Image(systemName: showOriginalMarkdown ? "character.bubble" : "character.bubble.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(showOriginalMarkdown ? .primary : .indigo)
+                        }
+                        .accessibilityLabel(showOriginalMarkdown ? String(localized: "查看译文") : String(localized: "查看原文"))
+                    }
+                    if artifactSnapshots.count > 1 {
+                        Button {
+                            showSnapshotsSheet = true
+                        } label: {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        .accessibilityLabel("查看历史版本")
+                    }
+                    if let url = shareURL {
+                        ShareLink(item: url, preview: SharePreview(data.title.isEmpty ? String(localized: "文档详情") : data.title)) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .accessibilityLabel("分享")
+                    }
+                }
+            }
+            .task(id: "\(data.uri)|\(selectedSnapshot?.index ?? -1)|\(activeRawMarkdown.count)|\(AIAssistManager.shared.isAnyContentTranslateActive)") {
+                let raw = activeRawMarkdown
+                showOriginalMarkdown = false
+                translatedMarkdown = AIAssistManager.shared.cachedMarkdownProseTranslation(raw)
+                guard !data.isLoading,
+                      AIAssistManager.shared.isAnyContentTranslateActive,
+                      AIAssistManager.needsStepDetailTranslation(raw) else { return }
+                isTranslatingMarkdown = true
+                defer { isTranslatingMarkdown = false }
+                if let tr = await AIAssistManager.shared.translateMarkdownProseOnDemand(
+                    raw,
+                    sourceModule: "ios.markdown_viewer",
+                    cascadeId: cascadeId
+                ) {
+                    translatedMarkdown = tr
+                }
+            }
+            .task(id: data.uri) {
+                guard let cid = cascadeId, !cid.isEmpty,
+                      let gw = AppSettings.shared.gatewayURL ?? AppSettings.shared.serverURL else { return }
+                if let list = try? await APIClient.shared.fetchArtifactSnapshots(
+                    cascadeId: cid,
+                    uri: data.uri,
+                    artifactName: data.title,
+                    baseURL: gw
+                ), list.count > 1 {
+                    artifactSnapshots = list
+                }
+            }
+            .sheet(isPresented: $showSnapshotsSheet) {
+                ArtifactSnapshotsSheet(snapshots: artifactSnapshots) { snap in
+                    selectedSnapshot = snap
+                }
+            }
+            .sheet(isPresented: $isShowingDocumentPicker) {
+                if let url = shareURL {
+                    DocumentExporterRepresentable(url: url) { _ in
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        toastSuccessMessage = String(localized: "已保存至“文件”")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
+                            toastSuccessMessage = nil
+                        }
+                    }
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+        .overlay(alignment: .center) {
+            if let msg = toastSuccessMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 40, weight: .semibold))
+                        .foregroundColor(.green)
+                    Text(msg)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundColor(.primary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .background(.ultraThinMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 20, x: 0, y: 8)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.78), value: toastSuccessMessage)
+        .fullScreenCover(item: $previewImage) { item in
+            ImageViewerSheet(item: item)
+                .presentationBackground(.clear)
+                .ignoresSafeArea()
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            let clean = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let unescaped = clean.removingPercentEncoding ?? clean
+            let lower = unescaped.lowercased()
+            let pathLower = url.path.lowercased()
+            let uriParam = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "uri" })?.value
+            let decodedFileName: String = {
+                if let param = uriParam, !param.isEmpty {
+                    let fn = (param as NSString).lastPathComponent.removingPercentEncoding ?? (param as NSString).lastPathComponent
+                    if !fn.isEmpty && fn != "raw" { return fn }
+                }
+                if let last = url.lastPathComponent.removingPercentEncoding, !last.isEmpty, last != "raw" {
+                    return last
+                }
+                return (unescaped as NSString).lastPathComponent
+            }()
+            
+            let videoExtensions = [".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv", ".3gp"]
+            let isVideo = videoExtensions.contains { ext in
+                lower.hasSuffix(ext) || pathLower.hasSuffix(ext) || (uriParam?.lowercased().hasSuffix(ext) ?? false)
+            }
+            if isVideo {
+                previewQuickLookTitle = decodedFileName
+                previewQuickLookURL = url
+                return .handled
+            }
+            
+            let imageExtensions = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".svg", ".ico", ".tiff", ".tif"]
+            let isImage = imageExtensions.contains { ext in
+                lower.hasSuffix(ext) || pathLower.hasSuffix(ext) || (uriParam?.lowercased().hasSuffix(ext) ?? false)
+            }
+            if isImage {
+                let resolved = APIClient.shared.resolveMediaURL(clean, baseURL: AppSettings.shared.serverURL ?? URL(string: "http://127.0.0.1:58900")!)
+                if let imgURL = URL(string: resolved) {
+                    previewImage = IdentifiableImage(url: imgURL)
+                    return .handled
+                }
+            }
+            return .systemAction
+        })
+        .sheet(isPresented: Binding(
+            get: { previewQuickLookURL != nil },
+            set: { if !$0 { previewQuickLookURL = nil } }
+        )) {
+            if let qlURL = previewQuickLookURL {
+                QuickLookPreviewSheet(url: qlURL, title: previewQuickLookTitle) {
+                    previewQuickLookURL = nil
+                }
+                .presentationDragIndicator(.visible)
+            }
+        }
+    }
+}

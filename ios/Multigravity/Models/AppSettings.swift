@@ -1,0 +1,1622 @@
+import Foundation
+import Observation
+import SwiftUI
+import UIKit
+
+public enum GatewayRouteKind: Equatable, Sendable {
+    case lan
+    case tailscale
+    case custom
+    case e2eeRelay
+    case cloudflareTunnel
+    case publicDirect
+}
+
+public struct GatewayRouteDescriptor: Equatable, Sendable {
+    public let kind: GatewayRouteKind
+    public let relayNodeId: String?
+    public let hostDisplay: String
+    public let isHTTPS: Bool
+    public let isE2EEActive: Bool
+
+    public var shortLabel: String {
+        switch kind {
+        case .lan:
+            return String(localized: "局域网直连")
+        case .tailscale:
+            return String(localized: "Tailscale 专网")
+        case .custom:
+            return String(localized: "自定义节点")
+        case .e2eeRelay:
+            if let node = relayNodeId {
+                return isE2EEActive
+                    ? String(localized: "E2EE 中继 (\(node))")
+                    : String(localized: "云中继 (\(node))")
+            }
+            return isE2EEActive
+                ? String(localized: "E2EE 中继")
+                : String(localized: "云中继")
+        case .cloudflareTunnel:
+            return String(localized: "Cloudflare 隧道")
+        case .publicDirect:
+            return isHTTPS ? String(localized: "公网 HTTPS") : String(localized: "公网直连")
+        }
+    }
+
+    public var securityLabel: String {
+        if isE2EEActive {
+            return String(localized: "E2EE 端到端加密")
+        }
+        switch kind {
+        case .lan:
+            return isHTTPS ? String(localized: "局域网 TLS") : String(localized: "局域网直连")
+        case .tailscale:
+            return String(localized: "WireGuard 专网加密")
+        case .custom, .e2eeRelay, .cloudflareTunnel, .publicDirect:
+            return isHTTPS ? String(localized: "TLS 传输加密") : String(localized: "明文直连")
+        }
+    }
+}
+
+public struct ServerEndpointItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let type: String // "lan", "ddns", "primary", "custom"
+    public let urlString: String
+    
+    public init(type: String, urlString: String) {
+        self.id = "\(type):\(urlString)"
+        self.type = type
+        self.urlString = urlString
+    }
+}
+
+public struct NotificationSoundOption: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let subtitle: String
+
+    public static let completeOptions: [NotificationSoundOption] = [
+        NotificationSoundOption(id: "glass", displayName: String(localized: "玻璃清脆"), subtitle: String(localized: "默认 · 清脆叮叮声")),
+        NotificationSoundOption(id: "chime", displayName: String(localized: "清脆风铃"), subtitle: String(localized: "柔和双音风铃")),
+        NotificationSoundOption(id: "bell", displayName: String(localized: "经典铃铛"), subtitle: String(localized: "明亮单音提醒")),
+        NotificationSoundOption(id: "paymentsuccess", displayName: String(localized: "清脆双响"), subtitle: String(localized: "轻快确认音效")),
+        NotificationSoundOption(id: "fanfare", displayName: String(localized: "欢快号角"), subtitle: String(localized: "阶段性里程碑")),
+        NotificationSoundOption(id: "default", displayName: String(localized: "系统默认"), subtitle: String(localized: "跟随 iOS 系统提示音")),
+        NotificationSoundOption(id: "silence", displayName: String(localized: "静音"), subtitle: String(localized: "仅横幅提醒不发声")),
+    ]
+
+    public static let actionOptions: [NotificationSoundOption] = [
+        NotificationSoundOption(id: "alarm", displayName: String(localized: "急促滴嘟"), subtitle: String(localized: "默认 · 强提醒警报")),
+        NotificationSoundOption(id: "electronic", displayName: String(localized: "电子警示"), subtitle: String(localized: "科技感高频双音")),
+        NotificationSoundOption(id: "anticipate", displayName: String(localized: "温和期待"), subtitle: String(localized: "不刺耳的渐进提示")),
+        NotificationSoundOption(id: "horn", displayName: String(localized: "号角提醒"), subtitle: String(localized: "穿透力强")),
+        NotificationSoundOption(id: "default", displayName: String(localized: "系统默认"), subtitle: String(localized: "跟随 iOS 系统提示音")),
+        NotificationSoundOption(id: "silence", displayName: String(localized: "静音"), subtitle: String(localized: "仅横幅提醒不发声")),
+    ]
+
+    public static let errorOptions: [NotificationSoundOption] = [
+        NotificationSoundOption(id: "suspense", displayName: String(localized: "悬疑低音"), subtitle: String(localized: "默认 · 低沉警示音效")),
+        NotificationSoundOption(id: "electronic", displayName: String(localized: "电子警示"), subtitle: String(localized: "科技感高频双音")),
+        NotificationSoundOption(id: "alarm", displayName: String(localized: "急促滴嘟"), subtitle: String(localized: "强提醒警报")),
+        NotificationSoundOption(id: "horn", displayName: String(localized: "号角提醒"), subtitle: String(localized: "穿透力强")),
+        NotificationSoundOption(id: "bell", displayName: String(localized: "经典铃铛"), subtitle: String(localized: "明亮单音提醒")),
+        NotificationSoundOption(id: "default", displayName: String(localized: "系统默认"), subtitle: String(localized: "跟随 iOS 系统提示音")),
+        NotificationSoundOption(id: "silence", displayName: String(localized: "静音"), subtitle: String(localized: "仅横幅提醒不发声")),
+    ]
+
+    public static func displayName(for id: String, in options: [NotificationSoundOption]) -> String {
+        options.first(where: { $0.id == id })?.displayName ?? id
+    }
+}
+
+extension Notification.Name {
+    public static let networkRoutingPreferenceChanged = Notification.Name("antigravity.network_routing_preference_changed")
+    public static let conversationSortOrderChanged = Notification.Name("antigravity.conversation_sort_order_changed")
+}
+
+@Observable
+public final class AppSettings {
+    public static let shared = AppSettings()
+    
+    private let serverURLKey = "antigravity.server_url"
+    private let primaryCloudURLKey = "antigravity.primary_cloud_url"
+    private let lanServerURLKey = "antigravity.lan_server_url"
+    private let relayServerURLKey = "antigravity.relay_server_url"
+    private let customServerURLKey = "antigravity.custom_server_url"
+    private let activeServerURLKey = "antigravity.active_server_url"
+    private let enableLiveActivityKey = "antigravity.enable_live_activity"
+    private let liveActivitySummaryVisibilityKey = QuotaWidgetConstants.liveActivitySummaryVisibilityKey
+    private let enablePushNotificationsKey = "antigravity.enable_push_notifications"
+    private let notificationCompleteSoundKey = "antigravity.notification_complete_sound"
+    private let notificationActionSoundKey = "antigravity.notification_action_sound"
+    private let notificationErrorSoundKey = "antigravity.notification_error_sound"
+    private let activeModelKey = "antigravity.active_model"
+    private let favoriteModel1Key = "antigravity.favorite_model_1"
+    private let favoriteModel2Key = "antigravity.favorite_model_2"
+    private let defaultGeminiModelKey = "antigravity.default_gemini_model"
+    private let defaultClaudeModelKey = "antigravity.default_claude_model"
+    private let defaultOrchestratorModelKey = "antigravity.default_orchestrator_model"
+    private let defaultNewSessionProviderKey = "antigravity.default_new_session_provider"
+    private let enableVoiceModeKey = "antigravity.enable_voice_mode"
+    private let voiceTroubleshootBubbleShownKey = "antigravity.voice_troubleshoot_bubble_shown"
+    private let weeklyPaceCursorKey = "antigravity.weekly_pace_cursor"
+    private let selectedQuotaBucketKey = "antigravity.selected_quota_bucket"
+    private let modelPickerQuotaEnabledKey = "antigravity.model_picker_quota_enabled"
+    private let modelPickerQuotaWeeklyKey = "antigravity.model_picker_quota_weekly"
+    private let themeModeKey = "antigravity.theme_mode"
+    private let appLanguageKey = "antigravity.app_language"
+    private let shareCardSkinKey = "antigravity.share_card_skin_id"
+    private let tokenHistoryChartKey = "antigravity.token_history_chart_type"
+    private let fontSizeScaleKey = "antigravity.font_size_scale"
+    private let knowledgeModeKey = "antigravity.knowledge_mode_enabled"
+    private let compactCollapseToolsKey = "antigravity.compact_collapse_tools"
+    private let compactCollapseTasksKey = "antigravity.compact_collapse_tasks"
+    private let compactHideHealthyContextKey = "antigravity.compact_hide_healthy_context"
+    private let showToolDetailsKey = "antigravity.show_tool_details"
+    private let showRunningTasksExpandedKey = "antigravity.show_running_tasks_expanded"
+    private let showAlwaysContextMeterKey = "antigravity.show_always_context_meter"
+    private let displayOptionsMigratedKey = "antigravity.display_options_migrated_v1"
+    private let newChatLaunchpadEnabledKey = "antigravity.new_chat_launchpad_enabled"
+    private let conversationSortOrderKey = "antigravity.conversation_sort_order"
+    private let gatewayPlatformKey = "antigravity.gateway_platform"
+    private let demoModeKey = "antigravity.demo_mode"
+    private let workspaceNotesKey = "antigravity.workspace_notes"
+    private let cachedPermissionPresetKey = "antigravity.cached_permission_preset"
+    private let showInputBarPermissionChipKey = "antigravity.show_input_bar_permission_chip"
+    private let confirmBeforeStopKey = "antigravity.confirm_before_stop"
+
+    /// Guard flag set during atomic gateway profile switches so intermediate property assignments
+    /// do not recursively write back or trigger redundant route-change broadcasts.
+    private var isApplyingGatewayProfile: Bool = false
+
+    private func mirrorToActiveGatewayProfileIfNeeded() {
+        guard !isApplyingGatewayProfile, !isDemoMode else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                GatewayProfileStore.shared.updateActiveProfileFromSettings(self)
+            }
+        } else {
+            Task { @MainActor in
+                guard !self.isApplyingGatewayProfile, !self.isDemoMode else { return }
+                GatewayProfileStore.shared.updateActiveProfileFromSettings(self)
+            }
+        }
+    }
+
+    public var workspaceNotes: [String: String] {
+        didSet {
+            UserDefaults.standard.set(workspaceNotes, forKey: workspaceNotesKey)
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+
+    public func workspaceNote(for pathOrUri: String) -> String {
+        workspaceNotes[pathOrUri] ?? ""
+    }
+
+    public func setWorkspaceNote(_ note: String, for pathOrUri: String) {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = workspaceNotes
+        if trimmed.isEmpty {
+            next.removeValue(forKey: pathOrUri)
+        } else {
+            next[pathOrUri] = trimmed
+        }
+        workspaceNotes = next
+    }
+
+    public enum ConversationSortOrder: String, CaseIterable, Identifiable, Sendable {
+        case recent = "recent"
+        case created = "created"
+
+        public var id: String { rawValue }
+
+        public var displayName: String {
+            switch self {
+            case .recent: return String(localized: "最近活跃")
+            case .created: return String(localized: "创建时间")
+            }
+        }
+    }
+
+    public var conversationSortOrder: ConversationSortOrder {
+        didSet {
+            UserDefaults.standard.set(conversationSortOrder.rawValue, forKey: conversationSortOrderKey)
+            if oldValue != conversationSortOrder {
+                NotificationCenter.default.post(name: .conversationSortOrderChanged, object: conversationSortOrder)
+            }
+        }
+    }
+
+    public enum ConversationListOrder: String, Hashable, Sendable {
+        case recentActivity
+        case creationTime
+    }
+
+    /// Unified compatibility bridge over upstream `conversationSortOrder` so both Settings,
+    /// gear long-press toggle, and manual folder drag-reorder stay in complete sync.
+    public var conversationListOrder: ConversationListOrder {
+        get { conversationSortOrder == .created ? .creationTime : .recentActivity }
+        set { conversationSortOrder = (newValue == .creationTime) ? .created : .recent }
+    }
+
+    private let groupConversationsByWorkspaceKey = "antigravity.group_conversations_by_workspace"
+    private let showHomeStatusFilterBarKey = "antigravity.show_home_status_filter_bar"
+    private let showConversationBranchBadgeKey = "antigravity.show_conversation_branch_badge"
+    private let useFloatingOverviewHubKey = "antigravity.use_floating_overview_hub"
+    private let useGlassAttachmentPopoverKey = "antigravity.use_glass_attachment_popover"
+
+    /// 首页工作区工作台模式（工作区折叠分组 + 顶部工具胶囊 + 左侧工作区抽屉 + 长按拖动排序；本机偏好，默认关闭以维持极简扁平列表）
+    public var groupConversationsByWorkspace: Bool {
+        didSet {
+            UserDefaults.standard.set(groupConversationsByWorkspace, forKey: groupConversationsByWorkspaceKey)
+        }
+    }
+
+    /// 首页状态快捷筛选条（全部 / 运行中 / 待处理 / 已完成 / 草稿；本机偏好，默认关闭）
+    public var showHomeStatusFilterBar: Bool {
+        didSet {
+            UserDefaults.standard.set(showHomeStatusFilterBar, forKey: showHomeStatusFilterBarKey)
+        }
+    }
+
+    /// 首页会话卡片 Git 分支标签（如 main；本机偏好，默认关闭）
+    public var showConversationBranchBadge: Bool {
+        didSet {
+            UserDefaults.standard.set(showConversationBranchBadge, forKey: showConversationBranchBadgeKey)
+        }
+    }
+
+    /// 对话页任务与工具面板形态：false = 经典底部任务辅助栏（默认），true = 右上角「概览」浮层 Hub
+    public var useFloatingOverviewHub: Bool {
+        didSet {
+            UserDefaults.standard.set(useFloatingOverviewHub, forKey: useFloatingOverviewHubKey)
+        }
+    }
+
+    /// 对话页附件选择方式：false = 经典相册直选抽屉（默认），true = 轻量玻璃气泡菜单（免完整相册权限）
+    public var useGlassAttachmentPopover: Bool {
+        didSet {
+            UserDefaults.standard.set(useGlassAttachmentPopover, forKey: useGlassAttachmentPopoverKey)
+        }
+    }
+
+    public enum FontSizeScale: String, CaseIterable, Identifiable, Sendable {
+        case compact = "compact"
+        case standard = "standard"
+        case comfortable = "comfortable"
+
+        public var id: String { rawValue }
+
+        public var displayName: String {
+            switch self {
+            case .compact: return String(localized: "紧凑 (90%)")
+            case .standard: return String(localized: "标准 (100%)")
+            case .comfortable: return String(localized: "舒适 (115%)")
+            }
+        }
+
+        public var bodyScale: CGFloat {
+            switch self {
+            case .compact: return 0.90
+            case .standard: return 1.00
+            case .comfortable: return 1.15
+            }
+        }
+
+        public var codeScale: CGFloat {
+            switch self {
+            case .compact: return 0.88
+            case .standard: return 1.00
+            case .comfortable: return 1.12
+            }
+        }
+    }
+    
+    public var gatewayPlatform: String? {
+        didSet {
+            if let val = gatewayPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                let normalized: String
+                switch val {
+                case "darwin", "macos", "mac": normalized = "darwin"
+                case "windows", "win": normalized = "windows"
+                case "linux": normalized = "linux"
+                default: normalized = val
+                }
+                UserDefaults.standard.set(normalized, forKey: gatewayPlatformKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: gatewayPlatformKey)
+            }
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+
+    public var gatewayPlatformDisplayName: String {
+        switch gatewayPlatform?.lowercased() {
+        case "windows", "win":
+            return String(localized: "Windows 网关")
+        case "darwin", "macos", "mac":
+            return String(localized: "Mac 网关")
+        case "linux":
+            return String(localized: "Linux 网关")
+        default:
+            return String(localized: "电脑网关")
+        }
+    }
+    
+    public var rawServerURL: String {
+        didSet {
+            UserDefaults.standard.set(rawServerURL, forKey: serverURLKey)
+            if !isApplyingGatewayProfile && activeServerURL != rawServerURL {
+                activeServerURL = rawServerURL
+            }
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+    
+    public var primaryCloudURL: String? {
+        didSet {
+            if let val = primaryCloudURL?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                if !NetworkTransport.isLocalOrPrivateHost(val) {
+                    UserDefaults.standard.set(val, forKey: primaryCloudURLKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: primaryCloudURLKey)
+                }
+            } else {
+                UserDefaults.standard.removeObject(forKey: primaryCloudURLKey)
+            }
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+    
+    public var lanServerURL: String? {
+        didSet {
+            if let val = lanServerURL {
+                UserDefaults.standard.set(val, forKey: lanServerURLKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: lanServerURLKey)
+            }
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+
+    public var relayServerURL: String? {
+        didSet {
+            if let val = relayServerURL {
+                UserDefaults.standard.set(val, forKey: relayServerURLKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: relayServerURLKey)
+            }
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+    
+    public var customServerURL: String? {
+        didSet {
+            if let val = customServerURL {
+                UserDefaults.standard.set(val, forKey: customServerURLKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: customServerURLKey)
+            }
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+    
+    public var activeServerURL: String? {
+        didSet {
+            if let val = activeServerURL {
+                UserDefaults.standard.set(val, forKey: activeServerURLKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: activeServerURLKey)
+            }
+            mirrorToActiveGatewayProfileIfNeeded()
+            guard !isApplyingGatewayProfile else { return }
+            let oldClean = oldValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .lowercased()
+            let newClean = activeServerURL?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .lowercased()
+            if oldClean != newClean {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .networkRoutingPreferenceChanged, object: nil)
+                }
+            }
+        }
+    }
+    
+    public var enableLiveActivities: Bool {
+        didSet {
+            UserDefaults.standard.set(enableLiveActivities, forKey: enableLiveActivityKey)
+        }
+    }
+
+    /// 实时活动与灵动岛标题与摘要显示模式（全部显示 / 锁屏隐藏 / 全部隐藏），仅本机生效并双写至 App Group。
+    public var liveActivitySummaryVisibility: LiveActivitySummaryVisibility {
+        didSet {
+            UserDefaults.standard.set(liveActivitySummaryVisibility.rawValue, forKey: liveActivitySummaryVisibilityKey)
+            QuotaWidgetStore.shared.saveLiveActivitySummaryVisibility(liveActivitySummaryVisibility)
+        }
+    }
+
+    public var enablePushNotifications: Bool {
+        didSet {
+            UserDefaults.standard.set(enablePushNotifications, forKey: enablePushNotificationsKey)
+        }
+    }
+
+    public var notificationCompleteSound: String {
+        didSet {
+            UserDefaults.standard.set(notificationCompleteSound, forKey: notificationCompleteSoundKey)
+        }
+    }
+
+    public var notificationActionSound: String {
+        didSet {
+            UserDefaults.standard.set(notificationActionSound, forKey: notificationActionSoundKey)
+        }
+    }
+
+    public var notificationErrorSound: String {
+        didSet {
+            UserDefaults.standard.set(notificationErrorSound, forKey: notificationErrorSoundKey)
+        }
+    }
+    
+    public var activeModel: String {
+        didSet {
+            UserDefaults.standard.set(activeModel, forKey: activeModelKey)
+        }
+    }
+    
+    /// 是否在输入框右侧显示「实时语音对话」入口按钮（默认关闭，关闭时保持传统的 ↑ 发送按钮）
+    public var enableVoiceMode: Bool {
+        didSet {
+            UserDefaults.standard.set(enableVoiceMode, forKey: enableVoiceModeKey)
+        }
+    }
+
+    /// 语音连接失败排查气泡是否已展示过（安装后永久只弹一次，解除配对不重置）
+    public var hasShownVoiceTroubleshootBubble: Bool {
+        didSet {
+            UserDefaults.standard.set(hasShownVoiceTroubleshootBubble, forKey: voiceTroubleshootBubbleShownKey)
+        }
+    }
+
+    /// 是否在 Weekly 额度条上显示时间匀速流逝刻度游标（默认开启）
+    public var weeklyPaceCursorEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(weeklyPaceCursorEnabled, forKey: weeklyPaceCursorKey)
+            syncWidgetConfiguration()
+            pushRoamingUIPrefPatch(.init(weeklyPaceCursor: weeklyPaceCursorEnabled))
+        }
+    }
+
+    /// 长按模型选择器的行内是否显示对应额度池剩余百分比（默认开启）
+    public var modelPickerQuotaEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(modelPickerQuotaEnabled, forKey: modelPickerQuotaEnabledKey)
+            pushRoamingUIPrefPatch(.init(modelPickerQuotaEnabled: modelPickerQuotaEnabled))
+        }
+    }
+
+    /// 模型选择器余量窗口：false = 5h（默认），true = Weekly
+    public var modelPickerQuotaWeekly: Bool {
+        didSet {
+            UserDefaults.standard.set(modelPickerQuotaWeekly, forKey: modelPickerQuotaWeeklyKey)
+            pushRoamingUIPrefPatch(.init(modelPickerQuotaWindow: modelPickerQuotaWeekly ? "weekly" : "5h"))
+        }
+    }
+
+    /// 新建对话页是否展示快捷启动台（默认开启；关闭后切回纯空白态并自动拉起键盘）
+    public var newChatLaunchpadEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(newChatLaunchpadEnabled, forKey: newChatLaunchpadEnabledKey)
+            pushRoamingUIPrefPatch(.init(newChatLaunchpadEnabled: newChatLaunchpadEnabled))
+        }
+    }
+
+    /// 首页额度条默认对齐显示的配额框（默认 Gemini · 5h）
+    public var selectedQuotaBucket: QuotaBucketKind {
+        didSet {
+            UserDefaults.standard.set(selectedQuotaBucket.rawValue, forKey: selectedQuotaBucketKey)
+            syncWidgetConfiguration()
+            pushRoamingUIPrefPatch(.init(selectedQuotaBucket: selectedQuotaBucket.rawValue))
+        }
+    }
+
+    /// 规范化漫游应用语言标签，与 Gateway `ui_preferences.go:normalizeAppLanguage` 严格对齐。
+    public static func normalizeAppLanguage(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = trimmed.replacingOccurrences(of: "_", with: "-").lowercased()
+        if low.isEmpty || low == "system" {
+            return "system"
+        }
+        if low == "zh-hant" || low.hasPrefix("zh-hant-") || low == "zh-tw" || low == "zh-hk" || low == "zh-mo" {
+            return "zh-Hant"
+        }
+        if low == "zh" || low == "zh-cn" || low.hasPrefix("zh-hans") {
+            return "zh-CN"
+        }
+        if low == "en" || low.hasPrefix("en-") {
+            return "en"
+        }
+        if low == "ja" || low.hasPrefix("ja-") {
+            return "ja"
+        }
+        if low == "tr" || low.hasPrefix("tr-") {
+            return "tr"
+        }
+        return "system"
+    }
+
+    /// 跨端漫游应用语言偏好："system" | "zh-CN" | "zh-Hant" | "en" | "ja" | "tr"（与 Gateway / Web / Android 对齐）
+    public var appLanguage: String {
+        didSet {
+            let normalized = Self.normalizeAppLanguage(appLanguage)
+            if appLanguage != normalized {
+                appLanguage = normalized
+                return
+            }
+            UserDefaults.standard.set(normalized, forKey: appLanguageKey)
+            pushRoamingUIPrefPatch(.init(appLanguage: normalized))
+        }
+    }
+
+    /// 外观主题模式："system"（跟随系统）、"light"（浅色）、"dark"（深色）
+    public var themeMode: String {
+        didSet {
+            if themeMode == "nord" {
+                themeMode = "dark"
+                return
+            }
+            UserDefaults.standard.set(themeMode, forKey: themeModeKey)
+            QuotaWidgetStore.shared.saveAppThemeMode(rawValue: themeMode)
+            applyAppearance()
+        }
+    }
+
+    /// 分享长图卡片（对话分享 & Token 历史分享共用）皮肤 ID；"auto" 表示跟随当前系统明暗
+    public var shareCardSkinID: String {
+        didSet {
+            UserDefaults.standard.set(shareCardSkinID, forKey: shareCardSkinKey)
+            pushRoamingUIPrefPatch(.init(shareCardSkinId: shareCardSkinID))
+        }
+    }
+
+    /// Token 历史页用户手动选择过的图表类型（空字符串表示自动按活跃天数决定）
+    public var tokenHistoryChartType: String {
+        didSet {
+            UserDefaults.standard.set(tokenHistoryChartType, forKey: tokenHistoryChartKey)
+        }
+    }
+
+    /// 字体缩放比例：紧凑、标准、舒适
+    public var fontSizeScale: FontSizeScale {
+        didSet {
+            UserDefaults.standard.set(fontSizeScale.rawValue, forKey: fontSizeScaleKey)
+        }
+    }
+
+    /// 对话界面：展开工具执行详情（默认开启；关闭后收起为单行摘要）
+    public var showToolExecutionDetails: Bool {
+        didSet {
+            UserDefaults.standard.set(showToolExecutionDetails, forKey: showToolDetailsKey)
+            pushRoamingUIPrefPatch(.init(showToolDetails: showToolExecutionDetails))
+        }
+    }
+
+    /// 对话界面：完整展开底部运行任务辅助栏（默认开启；关闭后单行折叠并保留终止按钮）
+    public var showRunningTasksExpanded: Bool {
+        didSet {
+            UserDefaults.standard.set(showRunningTasksExpanded, forKey: showRunningTasksExpandedKey)
+            pushRoamingUIPrefPatch(.init(showRunningTasksExpanded: showRunningTasksExpanded))
+        }
+    }
+
+    /// 对话界面：顶栏常驻上下文胶囊（默认开启；关闭后仅在 ≥ 70% 或预警时显示）
+    public var showAlwaysContextMeter: Bool {
+        didSet {
+            UserDefaults.standard.set(showAlwaysContextMeter, forKey: showAlwaysContextMeterKey)
+            pushRoamingUIPrefPatch(.init(showAlwaysContextMeter: showAlwaysContextMeter))
+        }
+    }
+
+    /// 电脑端同步缓存的 Agent 权限预设模式（"strict" / "default" / "auto" / "turbo"），避免每次打开设置跳变刷新
+    public var cachedPermissionPreset: String {
+        didSet {
+            UserDefaults.standard.set(cachedPermissionPreset, forKey: cachedPermissionPresetKey)
+            mirrorToActiveGatewayProfileIfNeeded()
+        }
+    }
+
+    /// 是否在聊天底边栏显示单会话权限快捷胶囊（默认关闭，保持底边栏零侵入；关闭时仍可长按右上角工具按钮修改当前会话权限）
+    public var showInputBarPermissionChip: Bool {
+        didSet {
+            UserDefaults.standard.set(showInputBarPermissionChip, forKey: showInputBarPermissionChipKey)
+            pushRoamingUIPrefPatch(.init(showInputBarPermissionChip: showInputBarPermissionChip))
+        }
+    }
+
+    /// 点击停止按钮时是否弹窗进行二次确认（默认关闭；开启后所有停止按钮均先弹窗确认，防止误触中断任务）
+    public var confirmBeforeStop: Bool {
+        didSet {
+            UserDefaults.standard.set(confirmBeforeStop, forKey: confirmBeforeStopKey)
+            pushRoamingUIPrefPatch(.init(confirmBeforeStop: confirmBeforeStop))
+        }
+    }
+
+    private var isApplyingRemoteUIPrefs: Bool = false
+    private var lastRemoteUIPrefsUpdatedAtMs: Int64 = 0
+
+    public func pushCockpitEmailMaskedToGateway(_ masked: Bool) {
+        pushRoamingUIPrefPatch(.init(cockpitEmailMasked: masked))
+    }
+
+    private func pushRoamingUIPrefPatch(_ patch: APIClient.RoamingUIPreferencesPatch) {
+        guard !isApplyingRemoteUIPrefs, !isDemoMode, isPaired, let gwUrl = gatewayURL else { return }
+        Task {
+            if let resp = try? await APIClient.shared.updateUIPreferences(patch, baseURL: gwUrl) {
+                await MainActor.run {
+                    if resp.updatedAtMs > self.lastRemoteUIPrefsUpdatedAtMs {
+                        self.lastRemoteUIPrefsUpdatedAtMs = resp.updatedAtMs
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    public func syncUIPreferencesFromGateway(baseURL: URL) async {
+        guard !isDemoMode, isPaired else { return }
+        guard let remote = try? await APIClient.shared.fetchUIPreferences(baseURL: baseURL) else { return }
+        if remote.updatedAtMs == 0 {
+            let masked = UserDefaults.standard.bool(forKey: "cockpit_email_masked")
+            let seed = APIClient.RoamingUIPreferencesPatch(
+                showToolDetails: showToolExecutionDetails,
+                showRunningTasksExpanded: showRunningTasksExpanded,
+                showAlwaysContextMeter: showAlwaysContextMeter,
+                newChatLaunchpadEnabled: newChatLaunchpadEnabled,
+                weeklyPaceCursor: weeklyPaceCursorEnabled,
+                modelPickerQuotaEnabled: modelPickerQuotaEnabled,
+                modelPickerQuotaWindow: modelPickerQuotaWeekly ? "weekly" : "5h",
+                showInputBarPermissionChip: showInputBarPermissionChip,
+                confirmBeforeStop: confirmBeforeStop,
+                // Keep mobile home workspace workbench mode device-local so iOS's default false never flips Desktop Web's default true on fresh gateways.
+                groupByWorkspace: nil,
+                selectedQuotaBucket: selectedQuotaBucket.rawValue,
+                cockpitEmailMasked: masked,
+                shareCardSkinId: shareCardSkinID,
+                appLanguage: appLanguage,
+                ifUnsetOnly: true
+            )
+            if let seeded = try? await APIClient.shared.updateUIPreferences(seed, baseURL: baseURL) {
+                lastRemoteUIPrefsUpdatedAtMs = max(lastRemoteUIPrefsUpdatedAtMs, seeded.updatedAtMs)
+                // Always reconcile against returned server snapshot so losing a first-seed race converges immediately.
+                applyRemoteUIPreferences(seeded)
+            }
+            return
+        }
+        guard remote.updatedAtMs > lastRemoteUIPrefsUpdatedAtMs else { return }
+        lastRemoteUIPrefsUpdatedAtMs = remote.updatedAtMs
+        applyRemoteUIPreferences(remote)
+    }
+
+    @MainActor
+    private func applyRemoteUIPreferences(_ remote: APIClient.RoamingUIPreferences) {
+        isApplyingRemoteUIPrefs = true
+        defer { isApplyingRemoteUIPrefs = false }
+
+        if showToolExecutionDetails != remote.showToolDetails {
+            showToolExecutionDetails = remote.showToolDetails
+        }
+        if showRunningTasksExpanded != remote.showRunningTasksExpanded {
+            showRunningTasksExpanded = remote.showRunningTasksExpanded
+        }
+        if showAlwaysContextMeter != remote.showAlwaysContextMeter {
+            showAlwaysContextMeter = remote.showAlwaysContextMeter
+        }
+        if newChatLaunchpadEnabled != remote.newChatLaunchpadEnabled {
+            newChatLaunchpadEnabled = remote.newChatLaunchpadEnabled
+        }
+        if weeklyPaceCursorEnabled != remote.weeklyPaceCursor {
+            weeklyPaceCursorEnabled = remote.weeklyPaceCursor
+        }
+        if modelPickerQuotaEnabled != remote.modelPickerQuotaEnabled {
+            modelPickerQuotaEnabled = remote.modelPickerQuotaEnabled
+        }
+        let remoteWeekly = (remote.modelPickerQuotaWindow.lowercased() == "weekly")
+        if modelPickerQuotaWeekly != remoteWeekly {
+            modelPickerQuotaWeekly = remoteWeekly
+        }
+        if showInputBarPermissionChip != remote.showInputBarPermissionChip {
+            showInputBarPermissionChip = remote.showInputBarPermissionChip
+        }
+        if let remoteConfirmStop = remote.confirmBeforeStop, confirmBeforeStop != remoteConfirmStop {
+            confirmBeforeStop = remoteConfirmStop
+        }
+        // Keep mobile home workspace workbench mode device-local so Desktop Web's default
+        // groupByWorkspace=true never hijacks iOS's minimalist default home feed.
+        if let bucket = QuotaBucketKind(rawValue: remote.selectedQuotaBucket), selectedQuotaBucket != bucket {
+            selectedQuotaBucket = bucket
+        }
+        if UserDefaults.standard.bool(forKey: "cockpit_email_masked") != remote.cockpitEmailMasked {
+            UserDefaults.standard.set(remote.cockpitEmailMasked, forKey: "cockpit_email_masked")
+            syncWidgetConfiguration()
+        }
+        if !remote.shareCardSkinId.isEmpty && shareCardSkinID != remote.shareCardSkinId {
+            shareCardSkinID = remote.shareCardSkinId
+        }
+        let normalizedLang = Self.normalizeAppLanguage(remote.appLanguage)
+        if appLanguage != normalizedLang {
+            appLanguage = normalizedLang
+        }
+    }
+
+    public var shouldCollapseTools: Bool {
+        !showToolExecutionDetails
+    }
+
+    public var shouldCollapseRunningTasks: Bool {
+        !showRunningTasksExpanded
+    }
+
+    /// 是否展示新建对话启动台（默认开启）
+    public var shouldShowNewChatLaunchpad: Bool {
+        newChatLaunchpadEnabled
+    }
+
+    /// 是否在首页与配额条上显示时间均速基准刻度针（默认开启）
+    public var shouldShowWeeklyPaceCursor: Bool {
+        weeklyPaceCursorEnabled
+    }
+
+    /// 是否在模型选择器行内显示额度池余量（默认开启）
+    public var shouldShowModelPickerQuota: Bool {
+        modelPickerQuotaEnabled
+    }
+
+    public func shouldShowContextMeter(
+        _ meter: ContextMeterItem?,
+        isRunning: Bool = false,
+        hasPendingInteraction: Bool = false
+    ) -> Bool {
+        guard let meter else { return false }
+        guard !showAlwaysContextMeter else { return true }
+        return meter.isOverflow == true
+            || meter.percentage >= 70
+            || meter.hasCacheWarning(isRunning: isRunning, hasPendingInteraction: hasPendingInteraction)
+    }
+
+    public func resolvedShareCardSkin(for systemScheme: ColorScheme) -> ThemePreset {
+        let fallbackDark: Bool
+        switch themeMode {
+        case "light": fallbackDark = false
+        case "dark": fallbackDark = true
+        default: fallbackDark = (systemScheme == .dark)
+        }
+        if shareCardSkinID == "auto" || shareCardSkinID.isEmpty {
+            return fallbackDark ? ThemePresetCatalog.defaultDark : ThemePresetCatalog.defaultLight
+        }
+        return ThemePresetCatalog.findByThemeKey(shareCardSkinID, fallbackIsDark: fallbackDark)
+    }
+
+    public var isNordTheme: Bool { false }
+
+    /// 供需要显式读取目标 ColorScheme 的组件使用。
+    /// 注意：不要在根视图上挂载 `.preferredColorScheme(settings.colorScheme)`，
+    /// SwiftUI 在 `.dark/.light -> nil` 切换时不会重置已弹出 `.sheet` 的外观，
+    /// 全应用外观统一由 `applyAppearance()` 通过 `UIWindow.overrideUserInterfaceStyle` 驱动。
+    public var colorScheme: ColorScheme? {
+        switch themeMode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
+    public var userInterfaceStyle: UIUserInterfaceStyle {
+        switch themeMode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return .unspecified
+        }
+    }
+
+    public func applyAppearance() {
+        let update = {
+            let style = self.userInterfaceStyle
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            for scene in scenes {
+                for window in scene.windows {
+                    window.overrideUserInterfaceStyle = style
+                    if let rootVC = window.rootViewController {
+                        Self.clearViewControllerAppearanceOverrides(from: rootVC)
+                    }
+                }
+            }
+        }
+        if Thread.isMainThread {
+            update()
+        } else {
+            DispatchQueue.main.async(execute: update)
+        }
+    }
+
+    /// 让所有非强制深色画廊的视图控制器保持 `.unspecified`，统一从所属 `UIWindow` 实时继承外观，
+    /// 避免已弹出的 `.sheet` 或 `NavigationStack` 子控制器残留旧的 `overrideUserInterfaceStyle`。
+    private static func clearViewControllerAppearanceOverrides(from vc: UIViewController) {
+        if vc is SingleImagePreviewController || vc is FullScreenGalleryViewController {
+            return
+        }
+        if vc.overrideUserInterfaceStyle != .unspecified {
+            vc.overrideUserInterfaceStyle = .unspecified
+        }
+        for child in vc.children {
+            clearViewControllerAppearanceOverrides(from: child)
+        }
+        if let presented = vc.presentedViewController {
+            clearViewControllerAppearanceOverrides(from: presented)
+        }
+    }
+    
+    /// 「常用模型」：设置页配置的两个常用模型（全模型全思考强度可选）。
+    /// 常用模型 1 为进入新会话的首选模型；单击输入框上方模型胶囊在常用模型 1 与常用模型 2 间快速切换。
+    public var favoriteModel1: String {
+        didSet { UserDefaults.standard.set(favoriteModel1, forKey: favoriteModel1Key) }
+    }
+
+    public var favoriteModel2: String {
+        didSet { UserDefaults.standard.set(favoriteModel2, forKey: favoriteModel2Key) }
+    }
+
+    /// 新建会话默认选用的具体模型（首选常用模型 1）
+    public var defaultNewSessionModel: String { favoriteModel1 }
+
+    public var activeModelEnum: String {
+        if let known = ModelCatalogStore.shared.modelEnum(forID: activeModel) { return known }
+        if let plannerID = ModelDefaultsLogic.resolvedPlannerModelID(forOrchestratorID: activeModel),
+           let knownPlanner = ModelCatalogStore.shared.modelEnum(forID: plannerID) {
+            return knownPlanner
+        }
+        if let staticPlanner = ModelDefaultsLogic.resolvedPlannerEnum(forID: activeModel) {
+            return staticPlanner
+        }
+        switch activeModelProviderKind {
+        case .claude: return "MODEL_PLACEHOLDER_M26"
+        case .orchestrator: return "MODEL_PLACEHOLDER_M537"
+        case .gemini, .other: return "MODEL_PLACEHOLDER_M532"
+        }
+    }
+
+    public var activeModelDisplayName: String {
+        ModelDefaultsLogic.compactDisplayName(forID: activeModel)
+    }
+
+    public var activeModelProviderKind: ModelProviderKind {
+        ModelDefaultsLogic.providerKind(forID: activeModel)
+    }
+
+    public var isClaudeActive: Bool {
+        ModelDefaultsLogic.isClaude(activeModel)
+    }
+
+    public func toggleActiveModel() {
+        activeModel = ModelDefaultsLogic.toggleFavoriteTarget(
+            current: activeModel,
+            favorite1: favoriteModel1,
+            favorite2: favoriteModel2
+        )
+    }
+
+    public func syncModel(from raw: String?) {
+        let target = ModelDefaultsLogic.resolveActive(
+            raw: raw,
+            current: activeModel,
+            geminiDefault: favoriteModel1,
+            claudeDefault: favoriteModel2
+        )
+        if activeModel != target {
+            activeModel = target
+        }
+    }
+    
+    public var candidateEndpoints: [ServerEndpointItem] {
+        var items: [ServerEndpointItem] = []
+        if let lan = lanServerURL, !lan.isEmpty {
+            let normalized = Self.normalize(raw: lan)?.absoluteString ?? lan
+            items.append(ServerEndpointItem(type: "lan", urlString: normalized))
+        }
+        if let custom = customServerURL, !custom.isEmpty {
+            let normalized = Self.normalize(raw: custom)?.absoluteString ?? custom
+            items.append(ServerEndpointItem(type: "custom", urlString: normalized))
+        }
+        if let cloud = primaryCloudURL, !cloud.isEmpty {
+            let normalized = Self.normalize(raw: cloud)?.absoluteString ?? cloud
+            items.append(ServerEndpointItem(type: "cloudflare", urlString: normalized))
+        }
+        if items.isEmpty && !rawServerURL.isEmpty {
+            let normalized = Self.normalize(raw: rawServerURL)?.absoluteString ?? rawServerURL
+            items.append(ServerEndpointItem(type: "primary", urlString: normalized))
+        }
+        return items
+    }
+    
+    /// Extracts the VPS relay node ID (e.g. `tw2`, `hk1`, `jp1`, `la2`) from `r-<sid>.<node>.<domain>`.
+    public static func extractRelayNodeId(from host: String) -> String? {
+        let clean = NetworkTransport.extractHost(from: host)
+        guard !clean.isEmpty else { return nil }
+        let parts = clean.split(separator: ".").map(String.init)
+        guard parts.count >= 4, parts[0].hasPrefix("r-") else { return nil }
+        let candidate = parts[1].lowercased()
+        let reserved: Set<String> = ["mgy", "relay", "ctl", "dispatcher", "www", "api"]
+        guard !reserved.contains(candidate),
+              candidate.count >= 2, candidate.count <= 8,
+              candidate.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
+            return nil
+        }
+        return candidate
+    }
+
+    private static func normalizedEndpointComparisonKey(_ raw: String?) -> String? {
+        guard let trimmed = raw?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Unified classifier for active and candidate gateway routes across settings, diagnostics, and status UI.
+    public static func classifyRoute(
+        url: URL,
+        lanURL: String? = nil,
+        customURL: String? = nil,
+        isE2EEReady: Bool = E2EECrypto.shared.isReady
+    ) -> GatewayRouteDescriptor {
+        let rawHost = url.host ?? ""
+        let cleanHost = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        let hostDisplay: String = {
+            if let port = url.port {
+                return cleanHost.contains(":") ? "[\(cleanHost)]:\(port)" : "\(cleanHost):\(port)"
+            }
+            return cleanHost.isEmpty ? url.absoluteString : cleanHost
+        }()
+        let isHTTPS = (url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "wss")
+        let targetKey = normalizedEndpointComparisonKey(url.absoluteString)
+        let matchesLan = targetKey != nil && targetKey == normalizedEndpointComparisonKey(lanURL)
+        let matchesCustom = targetKey != nil && targetKey == normalizedEndpointComparisonKey(customURL)
+        let isRelay = E2EECrypto.shared.isRelayHost(cleanHost)
+        let isE2EEActive = isHTTPS && isE2EEReady && isRelay
+
+        let kind: GatewayRouteKind
+        let relayNodeId: String?
+        if matchesLan || NetworkTransport.isLanOnlyHost(cleanHost) {
+            kind = .lan
+            relayNodeId = nil
+        } else if NetworkTransport.isTailscaleHost(cleanHost) {
+            kind = .tailscale
+            relayNodeId = nil
+        } else if matchesCustom {
+            kind = .custom
+            relayNodeId = nil
+        } else if isRelay {
+            kind = .e2eeRelay
+            relayNodeId = extractRelayNodeId(from: cleanHost)
+        } else if CloudflareAnycastAccelerator.isCloudflareTunnelHost(cleanHost)
+                    || cleanHost.hasSuffix(".trycloudflare.com")
+                    || cleanHost.hasSuffix(".multigravity.app")
+                    || cleanHost.hasSuffix(".jiuge.space") {
+            kind = .cloudflareTunnel
+            relayNodeId = nil
+        } else {
+            kind = .publicDirect
+            relayNodeId = nil
+        }
+
+        return GatewayRouteDescriptor(
+            kind: kind,
+            relayNodeId: relayNodeId,
+            hostDisplay: hostDisplay,
+            isHTTPS: isHTTPS,
+            isE2EEActive: isE2EEActive
+        )
+    }
+
+    /// Accurately describes the connection channel based on target endpoint and active interface
+    public static func describeEndpoint(url: URL, isCellular: Bool) -> String {
+        guard let host = url.host, !host.isEmpty else {
+            return isCellular ? String(localized: "蜂窝网络") : String(localized: "Wi-Fi")
+        }
+        let route = classifyRoute(
+            url: url,
+            lanURL: AppSettings.shared.lanServerURL,
+            customURL: AppSettings.shared.customServerURL
+        )
+        if route.kind == .lan {
+            return isCellular
+                ? String(localized: "蜂窝网络 (VPN 局域网)")
+                : String(localized: "Wi-Fi 局域网直连")
+        }
+        return isCellular
+            ? String(localized: "蜂窝网络 (\(route.shortLabel))")
+            : String(localized: "Wi-Fi (\(route.shortLabel))")
+    }
+    
+    /// HTTP is allowed only for loopback, RFC1918, Tailscale CGNAT (100.x), and .local.
+    public static func allowsCleartextHTTP(_ hostPort: String) -> Bool {
+        NetworkTransport.isLocalOrPrivateHost(hostPort)
+    }
+    
+    public static func normalize(raw: String) -> URL? {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return nil }
+        
+        // 1. Separate scheme if already provided
+        var scheme = ""
+        if let range = clean.range(of: "://") {
+            let parsedScheme = String(clean[..<range.lowerBound]).lowercased()
+            // M-2: Strictly enforce http and https schemes
+            guard parsedScheme == "http" || parsedScheme == "https" else {
+                return nil
+            }
+            scheme = parsedScheme + "://"
+            clean = String(clean[range.upperBound...])
+        }
+        
+        // 2. Determine scheme if not present: HTTP only for loopback / RFC1918 / Tailscale / .local.
+        if scheme.isEmpty {
+            scheme = allowsCleartextHTTP(clean) ? "http://" : "https://"
+        }
+        
+        return URL(string: scheme + clean)
+    }
+    
+    public var serverURL: URL? {
+        if isDemoMode { return DemoGateway.baseURL }
+        let isDirectWifi = NetworkStatus.shared.isDirectWifi
+        
+        if !isDirectWifi {
+            // Cellular / non-direct-Wi-Fi mode:
+            // - Plain cellular (no VPN): strictly avoid unverified LAN-only addresses (RFC1918 / .local).
+            // - Cellular + active VPN (e.g. Tailscale Subnet Router / WireGuard) or explicitly verified LAN
+            //   (e.g. travel router running Tailscale): allow LAN-only addresses ONLY after `/healthz` +
+            //   `gateway_id` verified reachability under the current path (cleared on any network change).
+            // - Tailscale virtual IPs (100.64/10, *.ts.net) and public hosts are always allowed in any slot.
+            func canUseOnCellular(_ raw: String, url: URL) -> Bool {
+                if !NetworkTransport.isLanOnlyHost(url.host ?? "") {
+                    return true
+                }
+                return NetworkStatus.shared.isVerifiedLanEndpoint(raw)
+            }
+
+            // Priority 1: Dynamic activeServerURL (if non-LAN or VPN-verified LAN)
+            if let active = activeServerURL, let url = Self.normalize(raw: active), canUseOnCellular(active, url: url) {
+                return url
+            }
+            
+            // Priority 2: Custom (if non-LAN or VPN-verified LAN)
+            if let custom = customServerURL, let url = Self.normalize(raw: custom), canUseOnCellular(custom, url: url) {
+                return url
+            }
+
+            // Priority 3: LAN slot if it holds a non-LAN address (e.g. Tailscale 100.x) or VPN-verified LAN
+            if let lan = lanServerURL, let url = Self.normalize(raw: lan), canUseOnCellular(lan, url: url) {
+                return url
+            }
+            
+            // Priority 4: Primary Cloudflare / E2EE Relay HTTPS Domain (default fallback on cellular)
+            if let cloud = primaryCloudURL, let url = Self.normalize(raw: cloud), canUseOnCellular(cloud, url: url) {
+                return url
+            }
+            
+            // Priority 5: rawServerURL only if permitted
+            if let raw = Self.normalize(raw: rawServerURL), canUseOnCellular(rawServerURL, url: raw) {
+                return raw
+            }
+            
+            return nil
+        } else {
+            // Wi-Fi mode:
+            // Priority 1: Dynamic activeServerURL (if elected and reachable)
+            if let active = activeServerURL, let url = Self.normalize(raw: active) {
+                return url
+            }
+            
+            // Priority 2: LAN (local direct connection for lowest latency)
+            if let lan = lanServerURL, let url = Self.normalize(raw: lan) {
+                return url
+            }
+            
+            // Priority 3: Custom
+            if let custom = customServerURL, let url = Self.normalize(raw: custom) {
+                return url
+            }
+            
+            // Priority 4: Primary Cloudflare HTTPS Domain
+            if let cloud = primaryCloudURL, let url = Self.normalize(raw: cloud) {
+                return url
+            }
+            
+            return Self.normalize(raw: rawServerURL)
+        }
+    }
+    
+    public var gatewayURL: URL? {
+        serverURL
+    }
+    
+    public var deviceToken: String? {
+        KeychainHelper.shared.read(key: .deviceToken)
+    }
+    
+    public var deviceID: String? {
+        KeychainHelper.shared.read(key: .deviceID)
+    }
+    
+    public private(set) var isPaired: Bool
+    
+    /// Demo mode: the app talks to the built-in `DemoGateway` instead of a real gateway
+    /// (used for App Review and for trying the app without a desktop).
+    public private(set) var isDemoMode: Bool = false
+    
+    public func enterDemoMode() {
+        DemoGateway.shared.reset()
+        DemoGateway.isEnabled = true
+        URLProtocol.registerClass(DemoURLProtocol.self)
+        DemoGateway.seedDrafts()
+        UserDefaults.standard.set(true, forKey: demoModeKey)
+        self.isDemoMode = true
+        self.isPaired = true
+        syncWidgetConfiguration()
+    }
+    
+    public func refreshPairedState() {
+        let token = KeychainHelper.shared.read(key: .deviceToken)
+        self.isPaired = isDemoMode || (token != nil && !token!.isEmpty)
+        syncWidgetConfiguration()
+    }
+    
+    public func updateEndpoints(
+        lan: String? = nil,
+        relay: String? = nil,
+        custom: String? = nil,
+        active: String? = nil,
+        primaryCloud: String? = nil
+    ) {
+        let token = KeychainHelper.shared.read(key: .deviceToken)
+        self.isPaired = isDemoMode || (token != nil && !token!.isEmpty)
+        if let lan = lan, !lan.isEmpty {
+            self.lanServerURL = lan
+        }
+        if let relay = relay, !relay.isEmpty {
+            self.relayServerURL = relay
+            if self.primaryCloudURL == nil || self.primaryCloudURL!.isEmpty {
+                self.primaryCloudURL = relay
+            }
+        }
+        if let cloud = primaryCloud, !cloud.isEmpty, !NetworkTransport.isLocalOrPrivateHost(cloud) {
+            self.primaryCloudURL = cloud
+        }
+        if let custom = custom, !custom.isEmpty {
+            let cleanCustom = custom.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            let cleanLan = self.lanServerURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            let cleanCloud = self.primaryCloudURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            if cleanCustom != cleanLan && cleanCustom != cleanCloud {
+                self.customServerURL = custom
+            }
+        }
+        if let active = active, !active.isEmpty {
+            self.activeServerURL = active
+            self.rawServerURL = active
+            if !NetworkTransport.isLocalOrPrivateHost(active) {
+                self.primaryCloudURL = active
+            }
+        }
+        syncWidgetConfiguration()
+    }
+
+    /// Silently hot-updates `primaryCloudURL` (and `relayServerURL` for `r-*` hosts) when a paired gateway
+    /// advertises a migrated cloud/relay endpoint, and switches `activeServerURL` when the device is currently
+    /// pinned to the previous cloud/official tunnel route (never clobbering active LAN, Tailscale, or custom routes).
+    @MainActor
+    public func applyAdvertisedCloudURL(_ rawCloudURL: String, syncWidget: Bool = true) {
+        let clean = rawCloudURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !clean.isEmpty,
+              let parsed = URL(string: clean),
+              let newHost = parsed.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased(),
+              !newHost.isEmpty,
+              !NetworkTransport.isLocalOrPrivateHost(newHost) else {
+            return
+        }
+
+        var changed = false
+        if newHost.hasPrefix("r-") {
+            E2EECrypto.shared.markHostRequiresE2EE(newHost)
+            let curRelay = relayServerURL?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if curRelay?.caseInsensitiveCompare(clean) != .orderedSame {
+                relayServerURL = clean
+                changed = true
+            }
+        }
+
+        let previousCloud = primaryCloudURL?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if previousCloud?.caseInsensitiveCompare(clean) != .orderedSame {
+            primaryCloudURL = clean
+            changed = true
+        }
+
+        if let active = activeServerURL?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+           !active.isEmpty,
+           active.caseInsensitiveCompare(clean) != .orderedSame {
+            let activeHost = NetworkTransport.extractHost(from: active)
+            let custom = customServerURL?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let isCustom = (custom != nil && !custom!.isEmpty && active.caseInsensitiveCompare(custom!) == .orderedSame)
+            let isUsingPreviousCloud = (previousCloud != nil && !previousCloud!.isEmpty && active.caseInsensitiveCompare(previousCloud!) == .orderedSame)
+            let isUsingOldCloudRoute =
+                !NetworkTransport.isLocalOrPrivateHost(activeHost) &&
+                !isCustom &&
+                (E2EECrypto.shared.isRelayHost(activeHost) || RelayPoolResolver.shared.isOfficialOrPoolHost(activeHost))
+            if isUsingPreviousCloud || isUsingOldCloudRoute {
+                let newRequiresE2EE = E2EECrypto.shared.isRelayHost(newHost)
+                if !newRequiresE2EE || E2EECrypto.shared.isReady {
+                    activeServerURL = clean
+                    changed = true
+                }
+            }
+        }
+
+        if syncWidget && changed {
+            syncWidgetConfiguration(reloadWidget: false)
+        }
+    }
+    
+    /// Hydrates AppSettings endpoints and per-gateway metadata from an activated `GatewayProfile`
+    /// without firing intermediate `.networkRoutingPreferenceChanged` notifications.
+    @MainActor
+    public func applyProfile(_ profile: GatewayProfile) {
+        isApplyingGatewayProfile = true
+        defer { isApplyingGatewayProfile = false }
+
+        DemoGateway.isEnabled = false
+        UserDefaults.standard.removeObject(forKey: demoModeKey)
+        self.isDemoMode = false
+        self.rawServerURL = profile.rawServerURL
+        self.primaryCloudURL = profile.primaryCloudURL
+        self.lanServerURL = profile.lanServerURL
+        self.relayServerURL = profile.relayServerURL
+        self.customServerURL = profile.customServerURL
+        self.activeServerURL = profile.activeServerURL ?? (profile.rawServerURL.isEmpty ? nil : profile.rawServerURL)
+        self.gatewayPlatform = profile.platform
+        self.workspaceNotes = profile.workspaceNotes
+        self.cachedPermissionPreset = profile.cachedPermissionPreset
+        self.lastRemoteUIPrefsUpdatedAtMs = 0
+
+        let token = KeychainHelper.shared.read(key: .deviceToken, profileId: profile.id)
+        self.isPaired = (token != nil && !token!.isEmpty)
+    }
+
+    public func unpair() {
+        clearActiveEndpointDefaults()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                GatewayProfileStore.shared.clearAllProfiles()
+            }
+        } else {
+            KeychainHelper.shared.clearAll()
+            KeychainHelper.shared.clearLegacy()
+        }
+        QuotaWidgetStore.shared.clearAll()
+        QuotaWidgetStore.shared.reloadWidgetTimelines()
+    }
+
+    /// Unpairs ONLY the currently active gateway profile; if another profile remains, smoothly switches to it
+    /// and returns `true`. Returns `false` if no paired gateways remain (caller should return to onboarding).
+    @MainActor
+    @discardableResult
+    public func unpairActiveProfile() -> Bool {
+        if isDemoMode {
+            clearActiveEndpointDefaults()
+            QuotaWidgetStore.shared.clearAll()
+            QuotaWidgetStore.shared.reloadWidgetTimelines()
+            return false
+        }
+        let store = GatewayProfileStore.shared
+        guard let activeId = store.activeProfileId else {
+            unpair()
+            return false
+        }
+        let (_, nextActive) = store.removeProfile(id: activeId)
+        if let next = nextActive {
+            _ = GatewaySwitcher.shared.switchTo(profileId: next.id, showToast: true, force: true)
+            return true
+        }
+        clearActiveEndpointDefaults()
+        QuotaWidgetStore.shared.clearAll()
+        QuotaWidgetStore.shared.reloadWidgetTimelines()
+        return false
+    }
+
+    private func clearActiveEndpointDefaults() {
+        isApplyingGatewayProfile = true
+        defer { isApplyingGatewayProfile = false }
+        DemoGateway.isEnabled = false
+        UserDefaults.standard.removeObject(forKey: demoModeKey)
+        self.isDemoMode = false
+        self.isPaired = false
+        self.rawServerURL = ""
+        self.primaryCloudURL = nil
+        self.lanServerURL = nil
+        self.relayServerURL = nil
+        self.customServerURL = nil
+        self.activeServerURL = nil
+        self.gatewayPlatform = nil
+        self.workspaceNotes = [:]
+        self.cachedPermissionPreset = "strict"
+        self.lastRemoteUIPrefsUpdatedAtMs = 0
+        UserDefaults.standard.removeObject(forKey: serverURLKey)
+        UserDefaults.standard.removeObject(forKey: primaryCloudURLKey)
+        UserDefaults.standard.removeObject(forKey: lanServerURLKey)
+        UserDefaults.standard.removeObject(forKey: "antigravity.ipv6_server_url")
+        UserDefaults.standard.removeObject(forKey: relayServerURLKey)
+        UserDefaults.standard.removeObject(forKey: customServerURLKey)
+        UserDefaults.standard.removeObject(forKey: activeServerURLKey)
+        UserDefaults.standard.removeObject(forKey: gatewayPlatformKey)
+        UserDefaults.standard.removeObject(forKey: workspaceNotesKey)
+        UserDefaults.standard.removeObject(forKey: cachedPermissionPresetKey)
+    }
+
+    /// Mirrors gateway endpoints, auth token, and preferred provider into the shared App Group container
+    /// so `QuotaStatusWidget` can refresh in the background while the phone is locked.
+    public func syncWidgetConfiguration(reloadWidget: Bool = true) {
+        var urls: [String] = []
+        var seen = Set<String>()
+        let rawCandidates: [String?] = [
+            serverURL?.absoluteString,
+            activeServerURL,
+            primaryCloudURL,
+            lanServerURL,
+            customServerURL,
+            relayServerURL,
+            rawServerURL,
+        ]
+        for raw in rawCandidates {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") else {
+                continue
+            }
+            let normalized = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let key = normalized.lowercased()
+            if seen.insert(key).inserted {
+                urls.append(normalized)
+            }
+        }
+
+        let preferClaude = (selectedQuotaBucket == .claude5h || selectedQuotaBucket == .claudeWeekly)
+        let isEmailMasked = UserDefaults.standard.bool(forKey: "cockpit_email_masked")
+        let config = QuotaWidgetEndpointConfig(
+            candidateBaseURLs: urls,
+            deviceToken: isDemoMode ? nil : deviceToken,
+            deviceID: isDemoMode ? nil : E2EECrypto.shared.currentDeviceID,
+            e2eeKeyB64: isDemoMode ? nil : E2EECrypto.shared.currentDeviceKeyB64,
+            preferClaude: preferClaude,
+            selectedBucketRaw: selectedQuotaBucket.rawValue,
+            paceCursorEnabled: shouldShowWeeklyPaceCursor,
+            isEmailMasked: isEmailMasked,
+            isDemoMode: isDemoMode,
+            isPaired: isPaired
+        )
+        QuotaWidgetStore.shared.saveConfig(config)
+        if isDemoMode {
+            let now = Date()
+            QuotaWidgetStore.shared.saveSnapshot(QuotaWidgetSnapshot.demoPlaceholder(now: now))
+            QuotaWidgetStore.shared.saveConversationsSnapshot(AgentConversationsWidgetSnapshot.demoPlaceholder(now: now))
+        }
+        if reloadWidget {
+            QuotaWidgetStore.shared.reloadWidgetTimelines()
+        }
+    }
+    
+    public init() {
+        // Clean up legacy keys
+        UserDefaults.standard.removeObject(forKey: "antigravity.prefer_cellular_network")
+        UserDefaults.standard.removeObject(forKey: "antigravity.prefer_cellular_v2_migrated")
+        UserDefaults.standard.removeObject(forKey: "antigravity.cf_token")
+        UserDefaults.standard.removeObject(forKey: "antigravity.cf_access_client_id")
+        UserDefaults.standard.removeObject(forKey: "antigravity.cf_access_client_secret")
+        UserDefaults.standard.removeObject(forKey: "antigravity.ipv6_server_url")
+        
+        let demo = UserDefaults.standard.bool(forKey: demoModeKey)
+        self.isDemoMode = demo
+        DemoGateway.isEnabled = demo
+        if demo { URLProtocol.registerClass(DemoURLProtocol.self) }
+        // Defensive cold-launch bootstrap: if AppSettings is touched before GatewayProfileStore,
+        // align KeychainHelper's active profile scope first so non-legacy profiles still resolve isPaired.
+        if KeychainHelper.shared.activeProfileId == nil,
+           let savedActiveProfileId = UserDefaults.standard.string(forKey: "antigravity.active_gateway_profile_id_v1"),
+           !savedActiveProfileId.isEmpty {
+            KeychainHelper.shared.setActiveProfileId(savedActiveProfileId)
+        }
+        let token = KeychainHelper.shared.read(key: .deviceToken)
+        self.isPaired = demo || (token != nil && !token!.isEmpty)
+        
+        let savedURL = UserDefaults.standard.string(forKey: serverURLKey) ?? "http://127.0.0.1:58900"
+        let savedCloud = UserDefaults.standard.string(forKey: primaryCloudURLKey)
+        let savedLan = UserDefaults.standard.string(forKey: lanServerURLKey)
+        let savedRelay = UserDefaults.standard.string(forKey: relayServerURLKey)
+        let savedCustom = UserDefaults.standard.string(forKey: customServerURLKey)
+        let savedActive = UserDefaults.standard.string(forKey: activeServerURLKey)
+        let savedLive = UserDefaults.standard.object(forKey: enableLiveActivityKey) as? Bool ?? true
+        
+        self.rawServerURL = savedURL
+        var effectiveCloud = savedCloud
+        if let s = effectiveCloud, NetworkTransport.isLocalOrPrivateHost(s) {
+            effectiveCloud = nil
+            UserDefaults.standard.removeObject(forKey: primaryCloudURLKey)
+        }
+        if (effectiveCloud == nil || effectiveCloud!.isEmpty) {
+            if let savedActive = savedActive, !savedActive.isEmpty,
+               !NetworkTransport.isLocalOrPrivateHost(savedActive) {
+                effectiveCloud = savedActive
+            } else if !savedURL.isEmpty, !NetworkTransport.isLocalOrPrivateHost(savedURL) {
+                effectiveCloud = savedURL
+            } else if let savedCustom = savedCustom, !savedCustom.isEmpty,
+                      !NetworkTransport.isLocalOrPrivateHost(savedCustom) {
+                effectiveCloud = savedCustom
+            } else if let savedRelay = savedRelay, !savedRelay.isEmpty,
+                      !NetworkTransport.isLocalOrPrivateHost(savedRelay) {
+                effectiveCloud = savedRelay
+            }
+        }
+        self.primaryCloudURL = effectiveCloud
+        self.lanServerURL = savedLan
+        self.relayServerURL = savedRelay
+        if let savedCustom = savedCustom {
+            let cleanCustom = savedCustom.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            let cleanLan = savedLan?.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            let cleanCloud = savedCloud?.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            
+            if cleanCustom == cleanLan ||
+               cleanCustom == cleanCloud ||
+               cleanCustom.hasSuffix(".mgy.jiuge.space") {
+                self.customServerURL = nil
+                UserDefaults.standard.removeObject(forKey: customServerURLKey)
+            } else {
+                self.customServerURL = savedCustom
+            }
+        } else {
+            self.customServerURL = nil
+        }
+        self.activeServerURL = savedActive
+        self.enableLiveActivities = savedLive
+        let savedSummaryVisibility: LiveActivitySummaryVisibility
+        if let raw = UserDefaults.standard.string(forKey: QuotaWidgetConstants.liveActivitySummaryVisibilityKey),
+           let parsed = LiveActivitySummaryVisibility.fromStored(raw) {
+            savedSummaryVisibility = parsed
+        } else {
+            savedSummaryVisibility = QuotaWidgetStore.shared.loadLiveActivitySummaryVisibility()
+        }
+        self.liveActivitySummaryVisibility = savedSummaryVisibility
+        UserDefaults.standard.set(savedSummaryVisibility.rawValue, forKey: QuotaWidgetConstants.liveActivitySummaryVisibilityKey)
+        QuotaWidgetStore.shared.saveLiveActivitySummaryVisibility(savedSummaryVisibility)
+        let savedPush = UserDefaults.standard.object(forKey: enablePushNotificationsKey) as? Bool ?? true
+        self.enablePushNotifications = savedPush
+        let savedCompleteSound = UserDefaults.standard.string(forKey: notificationCompleteSoundKey).flatMap { $0.isEmpty ? nil : $0 } ?? "glass"
+        self.notificationCompleteSound = NotificationSoundOption.completeOptions.contains(where: { $0.id == savedCompleteSound }) ? savedCompleteSound : "glass"
+        let savedActionSound = UserDefaults.standard.string(forKey: notificationActionSoundKey).flatMap { $0.isEmpty ? nil : $0 } ?? "alarm"
+        self.notificationActionSound = NotificationSoundOption.actionOptions.contains(where: { $0.id == savedActionSound }) ? savedActionSound : "alarm"
+        let savedErrorSound = UserDefaults.standard.string(forKey: notificationErrorSoundKey).flatMap { $0.isEmpty ? nil : $0 } ?? "suspense"
+        self.notificationErrorSound = NotificationSoundOption.errorOptions.contains(where: { $0.id == savedErrorSound }) ? savedErrorSound : "suspense"
+        
+        let legacyGemini = UserDefaults.standard.string(forKey: defaultGeminiModelKey).flatMap { $0.isEmpty ? nil : $0 } ?? ModelDefaultsLogic.fallbackGemini
+        let legacyClaude = UserDefaults.standard.string(forKey: defaultClaudeModelKey).flatMap { $0.isEmpty ? nil : $0 } ?? ModelDefaultsLogic.fallbackClaude
+        let legacyOrch = UserDefaults.standard.string(forKey: defaultOrchestratorModelKey).flatMap { $0.isEmpty ? nil : $0 } ?? ModelDefaultsLogic.fallbackOrchestrator
+        let legacyProvider = UserDefaults.standard.string(forKey: defaultNewSessionProviderKey).flatMap { $0.isEmpty ? nil : $0 } ?? "gemini"
+        let migratedFav1: String = {
+            switch legacyProvider {
+            case "claude": return legacyClaude
+            case "orchestrator": return legacyOrch
+            default: return legacyGemini
+            }
+        }()
+        let migratedFav2 = migratedFav1.caseInsensitiveCompare(legacyClaude) == .orderedSame ? legacyGemini : legacyClaude
+        let resolvedFav1 = UserDefaults.standard.string(forKey: favoriteModel1Key).flatMap { $0.isEmpty ? nil : $0 } ?? migratedFav1
+        let resolvedFav2 = UserDefaults.standard.string(forKey: favoriteModel2Key).flatMap { $0.isEmpty ? nil : $0 } ?? migratedFav2
+        self.favoriteModel1 = resolvedFav1
+        self.favoriteModel2 = resolvedFav2
+        let savedModel = UserDefaults.standard.string(forKey: activeModelKey).flatMap { $0.isEmpty ? nil : $0 } ?? resolvedFav1
+        self.activeModel = savedModel
+        
+        self.enableVoiceMode = UserDefaults.standard.bool(forKey: enableVoiceModeKey)
+        self.hasShownVoiceTroubleshootBubble = UserDefaults.standard.bool(forKey: voiceTroubleshootBubbleShownKey)
+        if UserDefaults.standard.object(forKey: weeklyPaceCursorKey) == nil {
+            self.weeklyPaceCursorEnabled = true
+        } else {
+            self.weeklyPaceCursorEnabled = UserDefaults.standard.bool(forKey: weeklyPaceCursorKey)
+        }
+        if UserDefaults.standard.object(forKey: modelPickerQuotaEnabledKey) == nil {
+            self.modelPickerQuotaEnabled = true
+        } else {
+            self.modelPickerQuotaEnabled = UserDefaults.standard.bool(forKey: modelPickerQuotaEnabledKey)
+        }
+        self.modelPickerQuotaWeekly = UserDefaults.standard.bool(forKey: modelPickerQuotaWeeklyKey)
+        if UserDefaults.standard.object(forKey: newChatLaunchpadEnabledKey) == nil {
+            self.newChatLaunchpadEnabled = true
+        } else {
+            self.newChatLaunchpadEnabled = UserDefaults.standard.bool(forKey: newChatLaunchpadEnabledKey)
+        }
+        let savedQuotaBucket = UserDefaults.standard.string(forKey: selectedQuotaBucketKey) ?? QuotaBucketKind.gemini5h.rawValue
+        self.selectedQuotaBucket = QuotaBucketKind(rawValue: savedQuotaBucket) ?? .gemini5h
+        let rawThemeMode = UserDefaults.standard.string(forKey: themeModeKey) ?? "system"
+        let resolvedThemeMode: String
+        if rawThemeMode == "nord" {
+            resolvedThemeMode = "dark"
+            UserDefaults.standard.set("dark", forKey: themeModeKey)
+        } else {
+            resolvedThemeMode = rawThemeMode
+        }
+        self.themeMode = resolvedThemeMode
+        QuotaWidgetStore.shared.saveAppThemeMode(rawValue: resolvedThemeMode)
+        self.appLanguage = Self.normalizeAppLanguage(UserDefaults.standard.string(forKey: appLanguageKey))
+        self.shareCardSkinID = UserDefaults.standard.string(forKey: shareCardSkinKey) ?? "auto"
+        self.tokenHistoryChartType = UserDefaults.standard.string(forKey: tokenHistoryChartKey) ?? ""
+        let savedScale = UserDefaults.standard.string(forKey: fontSizeScaleKey) ?? "standard"
+        self.fontSizeScale = FontSizeScale(rawValue: savedScale) ?? .standard
+        let savedSortOrder = UserDefaults.standard.string(forKey: conversationSortOrderKey) ?? ConversationSortOrder.recent.rawValue
+        self.conversationSortOrder = ConversationSortOrder(rawValue: savedSortOrder) ?? .recent
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: displayOptionsMigratedKey) {
+            let legacyCompact = defaults.bool(forKey: knowledgeModeKey)
+            let legacyCollapseTools = defaults.object(forKey: compactCollapseToolsKey) == nil
+                ? true
+                : defaults.bool(forKey: compactCollapseToolsKey)
+            let legacyCollapseTasks = defaults.object(forKey: compactCollapseTasksKey) == nil
+                ? true
+                : defaults.bool(forKey: compactCollapseTasksKey)
+            let legacyHideHealthyCtx = defaults.bool(forKey: compactHideHealthyContextKey)
+
+            let migratedShowTools = !(legacyCompact && legacyCollapseTools)
+            let migratedShowTasks = !(legacyCompact && legacyCollapseTasks)
+            let migratedShowCtx = !(legacyCompact && legacyHideHealthyCtx)
+            defaults.set(migratedShowTools, forKey: showToolDetailsKey)
+            defaults.set(migratedShowTasks, forKey: showRunningTasksExpandedKey)
+            defaults.set(migratedShowCtx, forKey: showAlwaysContextMeterKey)
+            defaults.set(true, forKey: displayOptionsMigratedKey)
+        }
+        self.showToolExecutionDetails = defaults.object(forKey: showToolDetailsKey) == nil
+            ? true
+            : defaults.bool(forKey: showToolDetailsKey)
+        self.showRunningTasksExpanded = defaults.object(forKey: showRunningTasksExpandedKey) == nil
+            ? true
+            : defaults.bool(forKey: showRunningTasksExpandedKey)
+        self.showAlwaysContextMeter = defaults.object(forKey: showAlwaysContextMeterKey) == nil
+            ? true
+            : defaults.bool(forKey: showAlwaysContextMeterKey)
+        self.gatewayPlatform = UserDefaults.standard.string(forKey: gatewayPlatformKey)
+        self.workspaceNotes = (UserDefaults.standard.dictionary(forKey: workspaceNotesKey) as? [String: String]) ?? [:]
+        self.cachedPermissionPreset = UserDefaults.standard.string(forKey: cachedPermissionPresetKey) ?? "strict"
+        self.showInputBarPermissionChip = UserDefaults.standard.bool(forKey: showInputBarPermissionChipKey)
+        self.confirmBeforeStop = UserDefaults.standard.bool(forKey: confirmBeforeStopKey)
+        self.groupConversationsByWorkspace = UserDefaults.standard.bool(forKey: groupConversationsByWorkspaceKey)
+        self.showHomeStatusFilterBar = UserDefaults.standard.bool(forKey: showHomeStatusFilterBarKey)
+        self.showConversationBranchBadge = UserDefaults.standard.bool(forKey: showConversationBranchBadgeKey)
+        self.useFloatingOverviewHub = UserDefaults.standard.bool(forKey: useFloatingOverviewHubKey)
+        self.useGlassAttachmentPopover = UserDefaults.standard.bool(forKey: useGlassAttachmentPopoverKey)
+        syncWidgetConfiguration(reloadWidget: false)
+    }
+}

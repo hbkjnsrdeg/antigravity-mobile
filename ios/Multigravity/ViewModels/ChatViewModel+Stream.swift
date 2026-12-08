@@ -1,0 +1,642 @@
+import Foundation
+import Observation
+import UIKit
+import SwiftUI
+
+extension ChatViewModel {
+    // MARK: - WebSocket Stream Integration
+    
+    func setupStreamClient() {
+        streamClient.onUpdate = { [weak self] payload in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.handleStreamPayload(payload)
+            }
+        }
+        
+        streamClient.onStatusChange = { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.handleStreamStatusChange(status)
+            }
+        }
+        
+        NotificationCenter.default.addObserver(
+            forName: .networkRoutingPreferenceChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, !self.cascadeId.isEmpty else { return }
+                let newRoute = NetworkStatus.normalizedEndpointKey(self.settings.serverURL?.absoluteString)
+                guard newRoute != self.lastConnectedRouteURL else { return }
+                self.lastConnectedRouteURL = newRoute
+                print("[ChatViewModel] Network routing preference changed, reconnecting stream...")
+                self.connectStream(force: false)
+                await self.loadMessages(isBackgroundPoll: true)
+            }
+        }
+    }
+    
+    func handleStreamStatusChange(_ status: StreamConnectionStatus) {
+        switch status {
+        case .connected:
+            stopPollingFallback()
+        case .failed, .disconnected, .connecting:
+            if pollTask == nil {
+                startPollingFallback()
+            }
+        }
+    }
+    
+    func handleStreamPayload(_ payload: StreamUpdatePayload) {
+        let existingClientMaxStep = self.messages.compactMap { self.extractStepIndex(from: $0) }.max() ?? -1
+        if !self.messages.isEmpty {
+            if let rawMessages = payload.messages {
+                let incomingMaxStep = rawMessages.compactMap {
+                    $0.stepIndex ?? ($0.id.hasPrefix("step-") ? Int($0.id.dropFirst(5)) : nil)
+                }.max() ?? -1
+                if self.shouldIgnoreStaleStepRegression(
+                    incomingMaxStep: incomingMaxStep,
+                    clientMaxStep: existingClientMaxStep
+                ) {
+                    return
+                }
+            } else if let incomingTotalSteps = payload.totalSteps,
+                      self.shouldIgnoreStaleStepRegression(
+                        incomingMaxStep: incomingTotalSteps - 1,
+                        clientMaxStep: existingClientMaxStep
+                      ) {
+                return
+            }
+        }
+
+        if let steps = payload.totalSteps, self.stepCount != steps {
+            self.stepCount = steps
+        }
+        if let tools = payload.totalTools, self.totalTools != tools {
+            self.totalTools = tools
+        }
+        if let dur = payload.duration, self.duration != dur {
+            self.duration = dur
+        }
+        if let cfg = payload.cascadeConfigRaw, !cfg.isEmpty {
+            if self.cascadeConfigRaw != cfg {
+                self.cascadeConfigRaw = cfg
+            }
+            if self.hasUserManuallySelectedModel {
+                self.updateCascadeConfigRawModel(self.activeModelEnum, modelName: self.activeModel)
+            }
+        }
+        ModelCatalogStore.shared.updateDesktopActiveModel(payload.desktopActiveModel, name: payload.desktopActiveModelName)
+        let isDraft = self.isDraftConversation
+        let hasSessionModel = payload.activeModel?.isEmpty == false
+        if hasSessionModel && !self.hasResolvedSessionModel {
+            self.hasResolvedSessionModel = true
+        }
+        let alignedModel = hasSessionModel
+            ? payload.activeModel
+            : (!isDraft ? payload.desktopActiveModel : nil)
+        let alignedName = hasSessionModel
+            ? payload.activeModelName
+            : (!isDraft ? payload.desktopActiveModelName : nil)
+        if let alignedModel, !alignedModel.isEmpty {
+            // Streaming updates occur during execution; do not override user manual model selection
+            if !self.hasUserManuallySelectedModel {
+                self.syncModel(from: alignedModel)
+            }
+        }
+        if !self.hasUserManuallySelectedModel, let name = alignedName, !name.isEmpty, self.activeModelName != name {
+            self.activeModelName = name
+        }
+        if let started = payload.startedAt, !started.isEmpty, self.startedAt != started {
+            self.startedAt = started
+        }
+        if let cm = payload.contextMeter, self.contextMeter != cm {
+            self.contextMeter = cm
+        }
+        if let ws = payload.workspaceUri, !ws.isEmpty, self.workspaceUri != ws {
+            self.workspaceUri = ws
+        }
+        let incomingSuggestions = payload.suggestedResponses ?? []
+        if self.suggestedResponses != incomingSuggestions {
+            self.suggestedResponses = incomingSuggestions
+            if self.dismissedPredictedSuggestion != incomingSuggestions.first {
+                self.dismissedPredictedSuggestion = nil
+            }
+        }
+        let incomingSource = payload.suggestedResponseSource ?? (incomingSuggestions.isEmpty ? "" : "native")
+        if self.suggestedResponseSource != incomingSource {
+            self.suggestedResponseSource = incomingSource
+        }
+        if self.activeFocus != payload.activeFocus {
+            self.activeFocus = payload.activeFocus
+        }
+        if self.activeFocusStartedAt != payload.activeFocusStartedAt {
+            self.activeFocusStartedAt = payload.activeFocusStartedAt
+        }
+        if self.activePlan != payload.activePlan {
+            self.activePlan = payload.activePlan
+        }
+        if let origin = payload.branchOrigin, self.branchOrigin != origin {
+            self.branchOrigin = origin
+        }
+        let incomingSides = payload.sideQuestions ?? []
+        if self.sideQuestions != incomingSides {
+            self.sideQuestions = incomingSides
+        }
+        
+        if let title = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty, title != "未命名会话" {
+            if self.currentTitle != title && !(payload.messages?.isEmpty == true) {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    self.currentTitle = title
+                }
+                self.cacheManager.updateConversationTitle(cascadeId: self.cascadeId, newTitle: title)
+            }
+        }
+        
+        if let outline = payload.turnOutline {
+            if self.turnOutline != outline {
+                self.turnOutline = outline
+            }
+        }
+        if payload.isScheduledTask == true && !self.isScheduledTask {
+            self.isScheduledTask = true
+        }
+        
+        if let rawMessages = payload.messages {
+            let parsedMessages = rawMessages.map { item -> ChatMessage in
+                let sender = ChatMessage.MessageSender.resolve(
+                    type: item.type,
+                    text: item.text,
+                    artifacts: item.artifacts,
+                    toolCount: item.toolCount,
+                    toolNames: item.toolNames,
+                    toolDetails: item.toolDetails
+                )
+                let imgDataList: [Data] = {
+                    guard let media = item.media, !media.isEmpty else { return [] }
+                    if !item.id.isEmpty,
+                       let cachedMedia = self.decodedStreamMediaCache[item.id],
+                       cachedMedia.rawMedia == media {
+                        return cachedMedia.decoded
+                    }
+                    let decoded = media.compactMap { Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }
+                    if !item.id.isEmpty {
+                        if self.decodedStreamMediaCache.count >= 32 {
+                            self.decodedStreamMediaCache.removeAll(keepingCapacity: true)
+                        }
+                        self.decodedStreamMediaCache[item.id] = (media, decoded)
+                    }
+                    return decoded
+                }()
+                let resolvedImageUrls: [String] = {
+                    let rawList = item.imageUrls ?? []
+                    guard let baseURL = self.settings.gatewayURL else { return rawList }
+                    return rawList.map { self.apiClient.resolveMediaURL($0, baseURL: baseURL) }
+                }()
+                return ChatMessage(
+                    id: item.id,
+                    sender: sender,
+                    content: item.text,
+                    thinking: item.thinking,
+                    toolCount: item.toolCount ?? 0,
+                    toolNames: item.toolNames ?? [],
+                    imageDataList: imgDataList,
+                    imageUrls: resolvedImageUrls,
+                    artifacts: item.artifacts ?? [],
+                    stepIndex: item.stepIndex ?? (item.id.hasPrefix("step-") ? Int(item.id.dropFirst(5)) : nil),
+                    attemptCount: item.attemptCount,
+                    maxAttempts: item.maxAttempts,
+                    model: item.model,
+                    modelName: item.modelName,
+                    subagent: item.subagent,
+                    workflow: item.workflow,
+                    stepPlan: item.stepPlan,
+                    focusText: item.focusText,
+                    startedAt: item.startedAt,
+                    timestamp: item.timestamp,
+                    slashCommands: item.slashCommands,
+                    clientMessageId: item.clientMessageId,
+                    errorKind: item.errorKind,
+                    isOverflow: item.isOverflow,
+                    thinkingDuration: item.thinkingDuration,
+                    thinkingBlocks: item.thinkingBlocks,
+                    toolDetails: item.toolDetails,
+                    isScheduledTask: item.isScheduledTask
+                )
+            }
+            var mergedParsedMessages: [ChatMessage] = []
+            for msg in parsedMessages {
+                if msg.isError, let last = mergedParsedMessages.last, last.isError {
+                    let parsed = APIClient.parseAttemptError(msg.content)
+                    let prevParsed = APIClient.parseAttemptError(last.content)
+                    if parsed.isAttempt && prevParsed.isAttempt && APIClient.normalizeErrKey(prevParsed.baseError) == APIClient.normalizeErrKey(parsed.baseError) {
+                        let newAttempt = max(parsed.attempt, (last.attemptCount ?? prevParsed.attempt) + 1)
+                        let maxAttempts = parsed.maxAttempts > 0 ? parsed.maxAttempts : (last.maxAttempts ?? 9)
+                        let retried = String(localized: "已重试 \(newAttempt) 次")
+                        let formatted = "\(parsed.prefix) (attempt \(newAttempt)/\(maxAttempts) · \(retried)): \(parsed.baseError)"
+                        mergedParsedMessages[mergedParsedMessages.count - 1] = ChatMessage(
+                            id: last.id,
+                            sender: .error,
+                            content: formatted,
+                            stepIndex: last.stepIndex,
+                            attemptCount: newAttempt,
+                            maxAttempts: maxAttempts
+                        )
+                        continue
+                    }
+                }
+                mergedParsedMessages.append(msg)
+            }
+            let clientMaxStep = self.messages.compactMap { self.extractStepIndex(from: $0) }.max() ?? -1
+            let serverMaxStep = mergedParsedMessages.compactMap { self.extractStepIndex(from: $0) }.max() ?? -1
+            let isTruncatedOrReverted = serverMaxStep < clientMaxStep || mergedParsedMessages.isEmpty
+            let hasExpandedHistory = self.messages.count > mergedParsedMessages.count && !isTruncatedOrReverted
+            
+            if mergedParsedMessages.isEmpty {
+                if self.pendingOptimisticMessageId == nil {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        self.messages = []
+                        self.turnOutline = []
+                        self.knownServerMessageIds = []
+                        self.hasMore = false
+                        self.nextOffset = 0
+                        self.stepCount = 0
+                        self.totalTools = 0
+                        self.duration = String(localized: "0秒")
+                        self.isNewConversation = true
+                        self.currentTitle = self.emptyConversationTitle
+                    }
+                    self.saveEmptySessionToCache()
+                }
+            } else if (payload.isFullSnapshot == true || isTruncatedOrReverted) && !hasExpandedHistory {
+                self.applySnapshotMessages(
+                    mergedParsedMessages,
+                    hasMore: payload.hasMore ?? false,
+                    nextOffset: payload.nextOffset ?? 0
+                )
+            } else {
+                self.mergeIncomingMessages(mergedParsedMessages)
+                if self.messages.contains(where: { self.extractStepIndex(from: $0) == 0 }) {
+                    if self.hasMore { self.hasMore = false }
+                    if self.nextOffset != 0 { self.nextOffset = 0 }
+                } else if let hm = payload.hasMore, !self.isLoadingOlder && !hasExpandedHistory {
+                    if self.hasMore != hm { self.hasMore = hm }
+                    if let no = payload.nextOffset, self.nextOffset != no {
+                        self.nextOffset = no
+                    }
+                }
+            }
+        }
+        
+        let previouslyRunning = self.isRunning
+        let wasAwaiting = self.isAwaitingResponse
+        let lastUserIdx = self.messages.lastIndex(where: { $0.isUser }) ?? -1
+        let latestTurn = lastUserIdx >= 0 ? self.messages.suffix(from: lastUserIdx + 1) : self.messages[...]
+        let latestEndedInError = latestTurn.last?.isError == true
+        
+        let statusString: String
+        let isStreamError: Bool
+        if payload.status == "CASCADE_RUN_STATUS_RUNNING" {
+            if !self.isRunning { self.isRunning = true }
+            if self.hasError { self.hasError = false }
+            if self.trajectoryErrorMessage != nil { self.trajectoryErrorMessage = nil }
+            isStreamError = false
+            statusString = "CASCADE_RUN_STATUS_RUNNING"
+        } else {
+            isStreamError = payload.hasError == true || payload.status == "CASCADE_RUN_STATUS_ERROR" || latestEndedInError
+            if self.hasError != isStreamError { self.hasError = isStreamError }
+            if isStreamError {
+                let errMsg = payload.errorMessage ?? latestTurn.last(where: { $0.isError })?.content
+                if self.trajectoryErrorMessage != errMsg { self.trajectoryErrorMessage = errMsg }
+                if self.isRunning { self.isRunning = false }
+                if self.isAwaitingResponse { self.isAwaitingResponse = false }
+                self.awaitingResponseSince = nil
+                statusString = "CASCADE_RUN_STATUS_ERROR"
+            } else {
+                statusString = payload.status ?? (previouslyRunning ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_DONE")
+                if statusString == "CASCADE_RUN_STATUS_RUNNING" {
+                    if !self.isRunning { self.isRunning = true }
+                } else if !self.isAwaitingResponse {
+                    if self.isRunning { self.isRunning = false }
+                }
+            }
+        }
+        
+        if let cp = payload.canProceed {
+            if !self.isRunning && !self.isAwaitingResponse {
+                self.proceedDismissed = (payload.proceedDismissed ?? false) || activityManager.isProceedDismissed(cascadeId: cascadeId, stepCount: self.stepCount)
+                self.updateProceedState(canProceed: cp, artifactUri: payload.proceedArtifactUri)
+            } else {
+                self.proceedDismissed = false
+                self.updateProceedState(canProceed: false, artifactUri: nil)
+            }
+        }
+        
+        if self.isAwaitingResponse && !isStreamError {
+            if self.pendingOptimisticMessageId != nil {
+                // Keep awaiting until server acknowledges the user message
+            } else if let lastUserIdx = self.messages.lastIndex(where: { $0.sender == .user }) {
+                let subsequent = self.messages.suffix(from: lastUserIdx + 1)
+                let hasAgentResponse = subsequent.contains(where: { $0.sender == .agent })
+                let hasErrorResponse = subsequent.contains(where: { $0.isError })
+                if hasAgentResponse || hasErrorResponse {
+                    self.isAwaitingResponse = false
+                    self.awaitingResponseSince = nil
+                    if statusString != "CASCADE_RUN_STATUS_RUNNING" {
+                        if self.isRunning { self.isRunning = false }
+                        if let cp = payload.canProceed {
+                            self.updateProceedState(canProceed: cp, artifactUri: payload.proceedArtifactUri)
+                        }
+                    }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } else if statusString != "CASCADE_RUN_STATUS_RUNNING" && !subsequent.isEmpty {
+                    self.isAwaitingResponse = false
+                    self.awaitingResponseSince = nil
+                    if self.isRunning { self.isRunning = false }
+                } else if !self.isRunning && previouslyRunning {
+                    if let since = awaitingResponseSince {
+                        let elapsed = Date().timeIntervalSince(since)
+                        if elapsed > 15.0 {
+                            self.isAwaitingResponse = false
+                            self.awaitingResponseSince = nil
+                        }
+                    }
+                }
+            }
+        }
+        
+        
+        if self.isRunning {
+            if let pi = payload.pendingInteraction, self.pendingInteraction != pi {
+                self.pendingInteraction = pi
+            }
+        } else if self.pendingInteraction != nil {
+            self.pendingInteraction = nil
+        }
+        
+        self.syncQueuedMessages(serverQueue: payload.queuedMessages)
+        
+        let newSubagents = payload.subagents ?? []
+        if newSubagents != self.subagents { self.subagents = newSubagents }
+        if let swarm = payload.swarm {
+            if self.swarmBrief != swarm { self.swarmBrief = swarm }
+        } else if payload.isFullSnapshot == true, self.swarmBrief != nil {
+            self.swarmBrief = nil
+        }
+        let newParent = payload.parentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedParent = (newParent?.isEmpty == false) ? newParent : nil
+        if self.parentConversationId != normalizedParent {
+            self.parentConversationId = normalizedParent
+        }
+        if self.subagentRole != payload.subagentRole {
+            self.subagentRole = payload.subagentRole
+        }
+        
+        if let tasks = payload.runningTasks {
+            if self.runningTasks != tasks { self.runningTasks = tasks }
+        } else if !self.isRunning && !self.isAwaitingResponse && !self.runningTasks.isEmpty {
+            self.runningTasks = []
+        }
+        
+        syncLiveActivity()
+        evaluateTurnDelightTransition(
+            previouslyRunning: previouslyRunning,
+            wasAwaiting: wasAwaiting,
+            isError: isStreamError
+        )
+        
+        let toCache = self.messages.filter { $0.id != self.pendingOptimisticMessageId && !$0.id.hasPrefix("optimistic-") }
+        cacheManager.saveSession(CachedChatSession(
+            cascadeId: cascadeId,
+            status: statusString,
+            duration: self.duration,
+            stepCount: self.stepCount,
+            totalTools: self.totalTools,
+            hasMore: self.hasMore,
+            nextOffset: self.nextOffset,
+            messages: toCache,
+            turnOutline: self.turnOutline.isEmpty ? nil : self.turnOutline,
+            title: self.currentTitle,
+            cascadeConfigRaw: self.cascadeConfigRaw,
+            canProceed: self.canProceed,
+            proceedArtifactUri: self.proceedArtifactUri,
+            pendingInteraction: self.pendingInteraction,
+            queuedMessages: self.queuedMessages,
+            runningTasks: self.runningTasks,
+            workspaceName: self.workspaceName,
+            branchOrigin: self.branchOrigin,
+            sideQuestions: self.sideQuestions.isEmpty ? nil : self.sideQuestions
+        ))
+        if self.pendingOptimisticMessageId == nil {
+            self.knownServerMessageIds = Set(toCache.map(\.id))
+        }
+        
+        let convStatus: ConversationItem.ConversationStatus = {
+            if self.hasError {
+                return .error
+            } else if (self.canProceed && !self.proceedDismissed) || self.pendingInteraction != nil {
+                return .action
+            } else if self.isRunning || self.runningTasks.hasBlockingTasks {
+                return .running
+            } else {
+                return .idle
+            }
+        }()
+        if self.initialConversationStatus != convStatus {
+            self.initialConversationStatus = convStatus
+        }
+        cacheManager.updateConversationStatus(cascadeId: cascadeId, status: convStatus)
+    }
+    
+    // Submit user decision on a pending interaction
+    @MainActor
+    public func submitInteraction(
+        optionId: String,
+        writeInText: String? = nil,
+        target: String? = nil,
+        questionResponses: [QuestionResponse]? = nil
+    ) async {
+        guard let interaction = pendingInteraction, let url = settings.serverURL else { return }
+        
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        isSubmittingInteraction = true
+        errorMessage = nil
+        
+        let selectedOpt = interaction.options.first(where: { $0.id == optionId })
+        let scope = selectedOpt?.scope ?? 1
+        let isPermission = interaction.type == "permission" || interaction.type == "file_permission"
+        let isDeny = (selectedOpt?.isDeny == true) || (isPermission && (optionId == "5" || optionId == "__write_in__"))
+        let allow = !isDeny
+        let writeIn = writeInText?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? ""
+        
+        do {
+            try await apiClient.submitInteraction(
+                cascadeId: cascadeId,
+                trajectoryId: interaction.trajectoryId,
+                stepIndex: interaction.stepIndex,
+                type: interaction.type,
+                optionId: optionId,
+                scope: scope,
+                allow: allow,
+                writeInResponse: writeIn,
+                skipped: false,
+                target: target ?? interaction.target,
+                questionResponses: questionResponses,
+                baseURL: url
+            )
+            
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                self.pendingInteraction = nil
+            }
+            self.isSubmittingInteraction = false
+            PushNotificationManager.shared.clearDeliveredNotifications(for: cascadeId, approvalOnly: true)
+            if allow {
+                self.currentTurnHadRemoteApproval = true
+                AppReviewManager.shared.recordInAppApprovalSucceeded(cascadeId: cascadeId)
+            }
+            
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            await self.loadMessages(isBackgroundPoll: true)
+        } catch {
+            isSubmittingInteraction = false
+            errorMessage = String(localized: "提交失败: \(error.localizedDescription)")
+            AppReviewManager.shared.recordFriction()
+        }
+    }
+    
+    // Skip the current interaction
+    @MainActor
+    public func skipInteraction(questionResponses: [QuestionResponse]? = nil) async {
+        guard let interaction = pendingInteraction, let url = settings.serverURL else { return }
+        
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        isSubmittingInteraction = true
+        errorMessage = nil
+        
+        do {
+            try await apiClient.submitInteraction(
+                cascadeId: cascadeId,
+                trajectoryId: interaction.trajectoryId,
+                stepIndex: interaction.stepIndex,
+                type: interaction.type,
+                optionId: "",
+                scope: 1,
+                allow: false,
+                writeInResponse: "",
+                skipped: true,
+                target: interaction.target,
+                questionResponses: questionResponses,
+                baseURL: url
+            )
+            
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                self.pendingInteraction = nil
+            }
+            self.isSubmittingInteraction = false
+            PushNotificationManager.shared.clearDeliveredNotifications(for: cascadeId, approvalOnly: true)
+            
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            await self.loadMessages(isBackgroundPoll: true)
+        } catch {
+            isSubmittingInteraction = false
+            errorMessage = String(localized: "跳过失败: \(error.localizedDescription)")
+        }
+    }
+    
+    public func connectStream(force: Bool = false) {
+        guard !cascadeId.isEmpty, let url = settings.serverURL else { return }
+        lastConnectedRouteURL = NetworkStatus.normalizedEndpointKey(url.absoluteString)
+        if DemoGateway.isEnabled {
+            // The demo gateway has no WebSocket; poll over HTTP instead.
+            startPollingFallback()
+            return
+        }
+        streamClient.connect(baseURL: url, cascadeId: cascadeId, force: force)
+    }
+    
+    
+    @MainActor
+    public func resumeActiveSession() async {
+        let hadActiveGraceWindow = (backgroundTaskId != .invalid || backgroundDisconnectTask != nil)
+        endBackgroundGraceTask()
+
+        let now = Date()
+        guard now.timeIntervalSince(lastResumeTime) > 1.0 else { return }
+        lastResumeTime = now
+
+        ConnectionManager.shared.ensureStarted()
+        ConnectionManager.shared.noteForegroundResume()
+        var switchedToLan = false
+        if settings.isPaired && !settings.isDemoMode {
+            switchedToLan = await ConnectionManager.shared.probeLanFastIfNeeded(timeout: 0.65)
+            if !switchedToLan {
+                let probeStale = ConnectionManager.shared.lastProbeDate.map { Date().timeIntervalSince($0) > 15 } ?? true
+                let needsVpnLanCheck: Bool = {
+                    guard ConnectionManager.shared.isVpnActive, !ConnectionManager.shared.isDirectWifi else {
+                        return false
+                    }
+                    guard let lanKey = NetworkStatus.normalizedEndpointKey(settings.lanServerURL) else {
+                        return false
+                    }
+                    return NetworkStatus.normalizedEndpointKey(settings.activeServerURL) != lanKey
+                }()
+                if probeStale || needsVpnLanCheck || (!cascadeId.isEmpty && streamClient.status != .connected) {
+                    Task {
+                        await ConnectionManager.shared.probeEndpoints()
+                    }
+                }
+            }
+        }
+
+        guard !cascadeId.isEmpty else { return }
+
+        let currentRouteKey = NetworkStatus.normalizedEndpointKey(settings.serverURL?.absoluteString)
+        let routeChanged = (currentRouteKey != lastConnectedRouteURL)
+        lastConnectedRouteURL = currentRouteKey
+
+        // 1. If the WebSocket stayed healthy inside our background grace window and the active route
+        //    did not change, keep it open without tearing down; otherwise force reconnect to discard
+        //    stale/suspended sockets or migrate onto newly promoted LAN and receive a fresh snapshot.
+        let shouldForceReconnect = switchedToLan || routeChanged || !(hadActiveGraceWindow && streamClient.status == .connected)
+        connectStream(force: shouldForceReconnect)
+        
+        // 2. Concurrently fetch latest trajectory and Desktop permission state for instantaneous UI refresh
+        await loadMessages(isBackgroundPoll: true)
+        await refreshPermissionSettings()
+        await checkAndRefreshTitle()
+    }
+    
+    @MainActor
+    public func handleAppBackground() {
+        guard !cascadeId.isEmpty else {
+            disconnectStream()
+            return
+        }
+        // Avoid duplicate registration when both scenePhase and UIApplication notification fire together
+        guard backgroundTaskId == .invalid else { return }
+
+        let shouldHoldLongGrace = isActivelyRunning || pendingInteraction != nil || canProceed
+        let graceSeconds: UInt64 = shouldHoldLongGrace ? 25 : 8
+
+        let taskId = UIApplication.shared.beginBackgroundTask(withName: "MultigravityStreamGrace") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.disconnectStream()
+            }
+        }
+        guard taskId != .invalid else {
+            disconnectStream()
+            return
+        }
+        backgroundTaskId = taskId
+        backgroundDisconnectTask?.cancel()
+        backgroundDisconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: graceSeconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.disconnectStream()
+        }
+    }
+    
+}

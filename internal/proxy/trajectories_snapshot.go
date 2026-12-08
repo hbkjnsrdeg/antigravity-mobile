@@ -1,0 +1,708 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// allTrajectoriesTTL bounds how stale a shared GetAllCascadeTrajectories snapshot may be.
+// The Watcher (1.5-3.5s), every client list poll (4-10s per device) and several one-off
+// lookups all need the same list; sharing one upstream call per TTL window keeps the
+// language_server (and our JSON decoding) from being hit once per consumer.
+const allTrajectoriesTTL = time.Second
+
+// maxAllTrajectoriesBody caps the upstream list response we are willing to buffer.
+var maxAllTrajectoriesBody int64 = 128 * 1024 * 1024
+
+// allTrajectoriesParsed holds pre-decoded lightweight indices over a GetAllCascadeTrajectories
+// response so stream change detection, subagent live lookups, and events list hashing never
+// repeatedly json.Unmarshal megabytes of raw list JSON on hot paths.
+type allTrajectoriesParsed struct {
+	sortedIDs []string
+	sigByID   map[string]uint64
+	liveByID  map[string]subagentLive
+}
+
+func parseSingleSummaryEntry(entry json.RawMessage) (uint64, subagentLive, bool) {
+	h := fnv.New64a()
+	_, _ = h.Write(entry)
+	sig := h.Sum64()
+
+	var s struct {
+		Status             string            `json:"status"`
+		StepCount          int               `json:"stepCount"`
+		WaitingSteps       []json.RawMessage `json:"waitingSteps"`
+		Summary            string            `json:"summary"`
+		TrajectoryMetadata struct {
+			ParentConversationID string `json:"parentConversationId"`
+		} `json:"trajectoryMetadata"`
+	}
+	if json.Unmarshal(entry, &s) == nil {
+		return sig, subagentLive{
+			Status:       s.Status,
+			StepCount:    s.StepCount,
+			WaitingSteps: len(s.WaitingSteps),
+			Title:        s.Summary,
+			Parent:       strings.TrimSpace(s.TrajectoryMetadata.ParentConversationID),
+		}, true
+	}
+	return sig, subagentLive{}, false
+}
+
+func parseAllTrajectoriesWithEntries(raw []byte) (map[string]json.RawMessage, *allTrajectoriesParsed) {
+	var env struct {
+		TrajectorySummaries map[string]json.RawMessage `json:"trajectorySummaries"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, nil
+	}
+	entries := env.TrajectorySummaries
+	if entries == nil {
+		entries = make(map[string]json.RawMessage)
+	}
+	return entries, buildTrajectoriesIndexFromMap(entries)
+}
+
+func parseAllTrajectoriesIndex(raw []byte) *allTrajectoriesParsed {
+	_, parsed := parseAllTrajectoriesWithEntries(raw)
+	return parsed
+}
+
+// cloneWithDelta produces a new immutable *allTrajectoriesParsed by applying O(|delta|) pre-parsed
+// updates and removals without re-hashing or re-unmarshaling unchanged entries.
+func (idx *allTrajectoriesParsed) cloneWithDelta(
+	deltaSigs map[string]uint64,
+	deltaLive map[string]subagentLive,
+	hasLive map[string]bool,
+	removed []string,
+) *allTrajectoriesParsed {
+	if idx == nil {
+		return &allTrajectoriesParsed{
+			sortedIDs: []string{},
+			sigByID:   make(map[string]uint64),
+			liveByID:  make(map[string]subagentLive),
+		}
+	}
+	newCap := len(idx.sigByID) + len(deltaSigs)
+	sigByID := make(map[string]uint64, newCap)
+	for k, v := range idx.sigByID {
+		sigByID[k] = v
+	}
+	liveByID := make(map[string]subagentLive, len(idx.liveByID)+len(deltaLive))
+	for k, v := range idx.liveByID {
+		liveByID[k] = v
+	}
+
+	idsChanged := false
+	for _, id := range removed {
+		if _, existed := sigByID[id]; existed {
+			delete(sigByID, id)
+			delete(liveByID, id)
+			idsChanged = true
+		}
+	}
+	for id, sig := range deltaSigs {
+		if _, existed := sigByID[id]; !existed {
+			idsChanged = true
+		}
+		sigByID[id] = sig
+		if hasLive[id] {
+			liveByID[id] = deltaLive[id]
+		} else {
+			delete(liveByID, id)
+		}
+	}
+
+	var sortedIDs []string
+	if !idsChanged {
+		sortedIDs = idx.sortedIDs
+	} else {
+		sortedIDs = make([]string, 0, len(sigByID))
+		for id := range sigByID {
+			sortedIDs = append(sortedIDs, id)
+		}
+		sort.Strings(sortedIDs)
+	}
+	return &allTrajectoriesParsed{
+		sortedIDs: sortedIDs,
+		sigByID:   sigByID,
+		liveByID:  liveByID,
+	}
+}
+
+func marshalTrajectorySummariesMap(entries map[string]json.RawMessage, sortedIDs []string) []byte {
+	total := 32
+	for id, raw := range entries {
+		total += len(id) + len(raw) + 6
+	}
+	var buf bytes.Buffer
+	buf.Grow(total)
+	buf.WriteString(`{"trajectorySummaries":{`)
+	first := true
+	if len(sortedIDs) > 0 {
+		for _, id := range sortedIDs {
+			raw, ok := entries[id]
+			if !ok || len(raw) == 0 {
+				continue
+			}
+			if !first {
+				buf.WriteByte(',')
+			}
+			first = false
+			buf.WriteString(strconv.Quote(id))
+			buf.WriteByte(':')
+			buf.Write(raw)
+		}
+	} else {
+		for id, raw := range entries {
+			if len(raw) == 0 {
+				continue
+			}
+			if !first {
+				buf.WriteByte(',')
+			}
+			first = false
+			buf.WriteString(strconv.Quote(id))
+			buf.WriteByte(':')
+			buf.Write(raw)
+		}
+	}
+	buf.WriteString(`}}`)
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	return out
+}
+
+func (idx *allTrajectoriesParsed) computeListSignature() (uint64, bool) {
+	if idx == nil {
+		return 0, false
+	}
+	var buf [8]byte
+	h := fnv.New64a()
+	for _, id := range idx.sortedIDs {
+		if IsDeletedCascade(id) {
+			continue
+		}
+		_, _ = h.Write([]byte(id))
+		_, _ = h.Write([]byte{0})
+		sig := idx.sigByID[id]
+		buf[0] = byte(sig >> 56)
+		buf[1] = byte(sig >> 48)
+		buf[2] = byte(sig >> 40)
+		buf[3] = byte(sig >> 32)
+		buf[4] = byte(sig >> 24)
+		buf[5] = byte(sig >> 16)
+		buf[6] = byte(sig >> 8)
+		buf[7] = byte(sig)
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte{1})
+	}
+	return h.Sum64(), true
+}
+
+type allTrajectoriesFlight struct {
+	done   chan struct{}
+	body   []byte
+	parsed *allTrajectoriesParsed
+	err    error
+}
+
+// allTrajectoriesSnapshot caches the raw (already gunzipped) GetAllCascadeTrajectories
+// response body for the active upstream, with single-flight de-duplication.
+// The zero value is ready to use. Cached bytes are shared and must be treated as read-only.
+type allTrajectoriesSnapshot struct {
+	mu        sync.Mutex
+	port      int
+	token     string
+	fetchedAt time.Time
+	entries   map[string]json.RawMessage
+	body      []byte // lazily encoded when nil and entries != nil
+	parsed    *allTrajectoriesParsed
+	flight    *allTrajectoriesFlight
+	gen       uint64 // bumped by invalidate so an in-flight result fetched before a mutation is not cached
+}
+
+// fetchAllTrajectoriesRaw returns the raw `{}`-request GetAllCascadeTrajectories body,
+// served from a shared snapshot no older than allTrajectoriesTTL.
+func (p *Proxy) fetchAllTrajectoriesRaw(ctx context.Context, port int, token string) ([]byte, error) {
+	return p.fetchAllTrajectoriesRawMaxAge(ctx, port, token, allTrajectoriesTTL)
+}
+
+func (p *Proxy) fetchAllTrajectoriesIndex(ctx context.Context, port int, token string) (*allTrajectoriesParsed, error) {
+	_, idx, err := p.fetchAllTrajectoriesMaxAgeOpts(ctx, port, token, allTrajectoriesTTL, false)
+	return idx, err
+}
+
+// fetchAllTrajectoriesRawMaxAge is fetchAllTrajectoriesRaw with a caller-chosen freshness bound.
+// maxAge <= 0 forces a refresh (joining one already in flight) and re-populates the shared snapshot,
+// so a periodic poller such as the Watcher keeps it warm for everyone else.
+func (p *Proxy) fetchAllTrajectoriesRawMaxAge(ctx context.Context, port int, token string, maxAge time.Duration) ([]byte, error) {
+	body, _, err := p.fetchAllTrajectoriesMaxAgeOpts(ctx, port, token, maxAge, true)
+	return body, err
+}
+
+func (p *Proxy) fetchAllTrajectoriesMaxAge(ctx context.Context, port int, token string, maxAge time.Duration) ([]byte, *allTrajectoriesParsed, error) {
+	return p.fetchAllTrajectoriesMaxAgeOpts(ctx, port, token, maxAge, true)
+}
+
+func (p *Proxy) fetchAllTrajectoriesMaxAgeOpts(ctx context.Context, port int, token string, maxAge time.Duration, needBody bool) ([]byte, *allTrajectoriesParsed, error) {
+	if port == 0 {
+		return nil, nil, fmt.Errorf("antigravity upstream not connected")
+	}
+	s := &p.allTrajectories
+
+	s.mu.Lock()
+	if (s.body != nil || s.entries != nil) && s.port == port && s.token == token && time.Since(s.fetchedAt) < maxAge {
+		if needBody && s.body == nil && s.entries != nil {
+			// Copy map header under lock and marshal outside s.mu so large 500+ session
+			// serialization never stalls concurrent readers or reactive summary updates.
+			entriesCopy := make(map[string]json.RawMessage, len(s.entries))
+			for k, v := range s.entries {
+				entriesCopy[k] = v
+			}
+			var sorted []string
+			if s.parsed != nil {
+				sorted = s.parsed.sortedIDs
+			}
+			genAtRead := s.gen
+			idx := s.parsed
+			s.mu.Unlock()
+			marshaled := marshalTrajectorySummariesMap(entriesCopy, sorted)
+			s.mu.Lock()
+			if s.gen == genAtRead && s.body == nil && s.entries != nil {
+				s.body = marshaled
+			}
+			s.mu.Unlock()
+			return marshaled, idx, nil
+		}
+		b, idx := s.body, s.parsed
+		s.mu.Unlock()
+		return b, idx, nil
+	}
+	f := s.flight
+	if f == nil {
+		f = &allTrajectoriesFlight{done: make(chan struct{})}
+		s.flight = f
+		gen := s.gen
+		go func() {
+			// Detached from any single caller's context so one cancelled waiter cannot fail the others;
+			// mediumClient still enforces its own timeout.
+			entries, body, err := p.fetchAllTrajectoriesComplete(context.Background(), port, token)
+			var parsed *allTrajectoriesParsed
+			if err == nil {
+				if entries != nil {
+					parsed = buildTrajectoriesIndexFromMap(entries)
+					if body == nil {
+						body = marshalTrajectorySummariesMap(entries, parsed.sortedIDs)
+					}
+				} else {
+					entries, parsed = parseAllTrajectoriesWithEntries(body)
+				}
+			}
+			s.mu.Lock()
+			if err == nil {
+				if s.gen == gen {
+					s.port, s.token, s.entries, s.body, s.parsed, s.fetchedAt = port, token, entries, body, parsed, time.Now()
+				} else if (s.body != nil || s.entries != nil) && s.port == port && s.token == token {
+					if s.body == nil && s.entries != nil {
+						entriesCopy := make(map[string]json.RawMessage, len(s.entries))
+						for k, v := range s.entries {
+							entriesCopy[k] = v
+						}
+						var sorted []string
+						if s.parsed != nil {
+							sorted = s.parsed.sortedIDs
+						}
+						curGen := s.gen
+						parsed = s.parsed
+						s.mu.Unlock()
+						marshaled := marshalTrajectorySummariesMap(entriesCopy, sorted)
+						s.mu.Lock()
+						if s.gen == curGen && s.body == nil && s.entries != nil {
+							s.body = marshaled
+						}
+						body = marshaled
+					} else {
+						body, parsed = s.body, s.parsed
+					}
+				}
+			}
+			f.body, f.parsed, f.err = body, parsed, err
+			s.flight = nil
+			s.mu.Unlock()
+			close(f.done)
+		}()
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-f.done:
+		return f.body, f.parsed, f.err
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+}
+
+// invalidateAllTrajectories drops the cached snapshot; call after RPCs that mutate the list.
+func (p *Proxy) invalidateAllTrajectories() {
+	s := &p.allTrajectories
+	s.mu.Lock()
+	s.entries = nil
+	s.body = nil
+	s.parsed = nil
+	s.gen++
+	s.mu.Unlock()
+	p.invalidateEnrichedListCache()
+	p.events.requestCheck()
+}
+
+// fetchAllTrajectoriesComplete assembles the complete conversation summary map by combining:
+//  1. JetboxSubscribeToSummaries (the authoritative full index streamed by Antigravity 2.32+,
+//     including all unloaded historical sessions and rich live fields such as backgroundTaskCount / notFullyIdle),
+//  2. GetAllCascadeTrajectories (RAM-loaded trajectories, supplying /btw side-question branches and
+//     immediate read-after-write state for recently mutated cascades).
+//
+// For older Antigravity builds where JetboxSubscribeToSummaries is explicitly unsupported, missing
+// unloaded sessions are backfilled from local conversation_summaries.db.
+func (p *Proxy) fetchAllTrajectoriesComplete(ctx context.Context, port int, token string) (map[string]json.RawMessage, []byte, error) {
+	if activePort, _ := p.ActiveUpstream(); activePort == port && port > 0 && p.streamingHTTPClient() != nil {
+		p.summariesHub.EnsureStarted(p, port)
+		p.summariesHub.WaitReady(ctx, port, 450*time.Millisecond)
+	}
+
+	hubEntries, hasHub := p.summariesHub.SnapshotEntries(port)
+	gatBody, gatErr := p.fetchAllTrajectoriesUpstream(ctx, port, token)
+
+	if hasHub && len(hubEntries) > 0 {
+		if gatErr == nil && len(gatBody) > 0 {
+			var env struct {
+				TrajectorySummaries map[string]json.RawMessage `json:"trajectorySummaries"`
+			}
+			if json.Unmarshal(gatBody, &env) == nil && len(env.TrajectorySummaries) > 0 {
+				for id, raw := range env.TrajectorySummaries {
+					if _, exists := hubEntries[id]; !exists || isCascadeRecentlyMutated(id) {
+						hubEntries[id] = raw
+					}
+				}
+			}
+		}
+		return hubEntries, nil, nil
+	}
+
+	if gatErr != nil {
+		return nil, nil, gatErr
+	}
+
+	// Fallback for Antigravity builds where JetboxSubscribeToSummaries is explicitly unsupported:
+	// merge unloaded historical summaries from local conversation_summaries.db underneath RAM entries,
+	// ONLY when localSummaries shares at least one conversation ID with upstream (confirming upstream
+	// is backed by the same local data dir rather than an isolated mock/remote instance).
+	if p.summariesHub.IsUnsupportedForPort(port) {
+		var env struct {
+			TrajectorySummaries map[string]json.RawMessage `json:"trajectorySummaries"`
+		}
+		if json.Unmarshal(gatBody, &env) == nil && len(env.TrajectorySummaries) > 0 {
+			if localSummaries, lerr := FetchLocalConversationSummaries(ctx); lerr == nil && len(localSummaries) > 0 {
+				hasOverlap := false
+				for id := range env.TrajectorySummaries {
+					if _, ok := localSummaries[id]; ok {
+						hasOverlap = true
+						break
+					}
+				}
+				if hasOverlap {
+					merged := make(map[string]json.RawMessage, len(localSummaries)+len(env.TrajectorySummaries))
+					for id, raw := range env.TrajectorySummaries {
+						merged[id] = raw
+					}
+					added := false
+					for id, item := range localSummaries {
+						if _, exists := merged[id]; exists || IsDeletedCascade(id) {
+							continue
+						}
+						if b, merr := json.Marshal(item); merr == nil {
+							merged[id] = b
+							added = true
+						}
+					}
+					if added {
+						return merged, nil, nil
+					}
+				}
+			}
+		}
+	}
+
+	return nil, gatBody, nil
+}
+
+func (p *Proxy) fetchAllTrajectoriesUpstream(ctx context.Context, port int, token string) ([]byte, error) {
+	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("{}"))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	if token != "" {
+		req.Header.Set("x-codeium-csrf-token", token)
+	}
+
+	resp, err := p.mediumClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := GetGzipReader(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("gzip reader failed: %w", err)
+		}
+		defer PutGzipReader(gz)
+		reader = gz
+	}
+
+	buf := GetHugeBuffer()
+	defer PutHugeBuffer(buf)
+	limit := maxAllTrajectoriesBody
+	if limit <= 0 {
+		limit = 128 * 1024 * 1024
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(reader, limit+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > limit {
+		return nil, fmt.Errorf("upstream GetAllCascadeTrajectories response exceeds %s safety limit", formatByteLimit(limit))
+	}
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	return out, nil
+}
+
+// computeGatewaySummary aggregates lightweight (running, action, unread, total_active) counters
+// from the shared GetAllCascadeTrajectories snapshot and in-memory trajectory cache.
+// When allowFetch is false, it only inspects an already-warm snapshot (0ms cost, no upstream call).
+func (p *Proxy) computeGatewaySummary(ctx context.Context, allowFetch bool) *GatewaySummary {
+	port, token := p.ActiveUpstream()
+	if port == 0 {
+		return nil
+	}
+
+	var raw []byte
+	if allowFetch {
+		subCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		b, err := p.fetchAllTrajectoriesRawMaxAge(subCtx, port, token, 5*time.Second)
+		if err != nil || len(b) == 0 {
+			return nil
+		}
+		raw = b
+	} else {
+		s := &p.allTrajectories
+		s.mu.Lock()
+		if (s.body != nil || s.entries != nil) && s.port == port && s.token == token && time.Since(s.fetchedAt) < 10*time.Second {
+			if s.body == nil && s.entries != nil {
+				var sorted []string
+				if s.parsed != nil {
+					sorted = s.parsed.sortedIDs
+				}
+				s.body = marshalTrajectorySummariesMap(s.entries, sorted)
+			}
+			raw = s.body
+		}
+		s.mu.Unlock()
+		if len(raw) == 0 {
+			return nil
+		}
+	}
+
+	var env struct {
+		TrajectorySummaries map[string]map[string]interface{} `json:"trajectorySummaries"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || env.TrajectorySummaries == nil {
+		return nil
+	}
+
+	// Build parent map for running subagent propagation.
+	parentMap := make(map[string]string, len(env.TrajectorySummaries))
+	rawStatuses := make(map[string]string, len(env.TrajectorySummaries))
+	for id, s := range env.TrajectorySummaries {
+		if s == nil {
+			continue
+		}
+		if st, ok := s["status"].(string); ok {
+			rawStatuses[id] = st
+		}
+		if meta, ok := s["trajectoryMetadata"].(map[string]interface{}); ok && meta != nil {
+			if pid, ok := meta["parentConversationId"].(string); ok && strings.TrimSpace(pid) != "" {
+				parentMap[id] = strings.TrimSpace(pid)
+			}
+		}
+	}
+	resolveAncestor := func(id string) string {
+		cur := id
+		for depth := 0; depth < 8; depth++ {
+			pid := parentMap[cur]
+			if pid == "" {
+				return ""
+			}
+			ps := env.TrajectorySummaries[pid]
+			if ps == nil {
+				return ""
+			}
+			if !isSubagentTrajectoryMap(ps, pid) {
+				return pid
+			}
+			cur = pid
+		}
+		return ""
+	}
+
+	runningSubagentParents := make(map[string]bool)
+	for id, s := range env.TrajectorySummaries {
+		if s == nil || IsDeletedCascade(id) {
+			continue
+		}
+		if isSubagentTrajectoryMap(s, id) {
+			if rawStatuses[id] == "CASCADE_RUN_STATUS_RUNNING" {
+				if anc := resolveAncestor(id); anc != "" {
+					runningSubagentParents[anc] = true
+				}
+			}
+		}
+	}
+
+	// Snapshot in-memory parsed trajectory cache for accurate pending interaction / active task signals.
+	defaultTrajCache.trajCacheMu.RLock()
+	type cachedSnap struct {
+		fetchedAt time.Time
+		data      *upstreamTrajectoryResp
+	}
+	cachedByID := make(map[string]cachedSnap, len(defaultTrajCache.trajCache))
+	for cid, entry := range defaultTrajCache.trajCache {
+		if entry != nil && entry.data != nil {
+			cachedByID[cid] = cachedSnap{fetchedAt: entry.fetchedAt, data: entry.data}
+		}
+	}
+	defaultTrajCache.trajCacheMu.RUnlock()
+
+	parseISO := func(v interface{}) (time.Time, bool) {
+		str, ok := v.(string)
+		if !ok || strings.TrimSpace(str) == "" {
+			return time.Time{}, false
+		}
+		if t, err := time.Parse(time.RFC3339Nano, str); err == nil {
+			return t, true
+		}
+		if t, err := time.Parse(time.RFC3339, str); err == nil {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+
+	out := &GatewaySummary{}
+	for id, s := range env.TrajectorySummaries {
+		if s == nil || IsDeletedCascade(id) || isSubagentTrajectoryMap(s, id) {
+			continue
+		}
+		ann, _ := s["annotations"].(map[string]interface{})
+		archived := false
+		if ann != nil {
+			if a, ok := ann["archived"].(bool); ok {
+				archived = a
+			}
+		}
+		if !archived {
+			if diskArchived, found := readAnnotationArchived(id); found && diskArchived {
+				archived = true
+			}
+		}
+		if archived {
+			continue
+		}
+
+		status := rawStatuses[id]
+		stepCount := 0
+		if sc, ok := s["stepCount"].(float64); ok {
+			stepCount = int(sc)
+		}
+		hasTitle := false
+		if ann != nil {
+			if t, ok := ann["title"].(string); ok && strings.TrimSpace(t) != "" {
+				hasTitle = true
+			}
+		}
+		if !hasTitle {
+			if sm, ok := s["summary"].(string); ok && strings.TrimSpace(sm) != "" {
+				hasTitle = true
+			}
+		}
+		if stepCount == 0 && status != "CASCADE_RUN_STATUS_RUNNING" && !hasTitle {
+			continue
+		}
+
+		out.TotalActive++
+
+		needsInput, _ := s["needsInput"].(bool)
+		isRunning := status == "CASCADE_RUN_STATUS_RUNNING" || runningSubagentParents[id]
+		modStr, _ := s["lastModifiedTime"].(string)
+		if entry, ok := defaultSummaryEnrichment.GetFresh(id, stepCount, modStr, status); ok {
+			proceedDismissed := entry.CanProceed && IsProceedDismissed(entry.CascadeID, entry.StepCount)
+			if entry.HasPendingInteract || (entry.CanProceed && !proceedDismissed) {
+				needsInput = true
+			}
+			if entry.HasRunningTasks || entry.HasRunningSubagents {
+				isRunning = true
+			}
+		} else if sn, ok := cachedByID[id]; ok && isTrajectorySnapshotFreshForSummary(s, status, sn.fetchedAt, sn.data) {
+			details := p.ParseTrajectoryDetailsCached(sn.data)
+			if details.PendingInteraction != nil || details.CanProceed {
+				needsInput = true
+			}
+			if HasActiveNonDaemonTasks(details.RunningTasks) || details.HasRunningSubagents {
+				isRunning = true
+			}
+		}
+
+		if needsInput {
+			out.ActionCount++
+			continue
+		}
+		if isRunning {
+			out.RunningCount++
+			continue
+		}
+
+		unread := false
+		if ann != nil {
+			if mu, ok := ann["markedAsUnread"].(bool); ok && mu {
+				unread = true
+			} else if modT, hasMod := parseISO(s["lastModifiedTime"]); hasMod {
+				if viewT, hasView := parseISO(ann["lastUserViewTime"]); hasView && modT.After(viewT) {
+					unread = true
+				}
+			}
+		}
+		if unread {
+			out.UnreadCount++
+		}
+	}
+
+	return out
+}

@@ -1,0 +1,1827 @@
+// ==========================================================================
+// Cockpit Quota Monitor Module
+// ==========================================================================
+// 功能参数：是否在 Cockpit Tools 页面显示账号切换按钮。
+// 网关会先退出电脑上的 Antigravity，再让 Cockpit 注入 token 并重启 IDE。
+const ENABLE_COCKPIT_SWITCH = true;
+
+function isCockpitSwitchEnabled() {
+  if (typeof window !== "undefined" && typeof window.ENABLE_COCKPIT_SWITCH === "boolean") {
+    return window.ENABLE_COCKPIT_SWITCH;
+  }
+  return ENABLE_COCKPIT_SWITCH;
+}
+
+let currentCockpitQuotas = null;
+
+const QUOTA_BUCKET_KEY = "cockpit_selected_quota_bucket";
+const QUOTA_BUCKET_TITLES = {
+  auto: "自动最紧",
+  gemini_5h: "Gemini · 5h",
+  gemini_weekly: "Gemini · Weekly",
+  claude_5h: "Claude · 5h",
+  claude_weekly: "Claude · Weekly"
+};
+let selectedQuotaBucket = localStorage.getItem(QUOTA_BUCKET_KEY) || "gemini_5h";
+if (!QUOTA_BUCKET_TITLES[selectedQuotaBucket]) {
+  selectedQuotaBucket = "gemini_5h";
+}
+
+function isFreeAccount(acc) {
+  if (!acc) return true;
+  return (acc.subscription_tier && acc.subscription_tier.toUpperCase() === "FREE") ||
+    (!acc.gemini_5h && !acc.claude_5h);
+}
+
+function resolveAccountQuotaDisplay(acc, preferredKey) {
+  if (!acc) return null;
+  const fallbackOrder = isFreeAccount(acc)
+    ? ["gemini_weekly", "claude_weekly"]
+    : ["gemini_5h", "gemini_weekly", "claude_5h", "claude_weekly"];
+  if (preferredKey === "auto") {
+    let tightest = null;
+    for (const key of fallbackOrder) {
+      if (!acc[key]) continue;
+      if (!tightest || (acc[key].remaining_percent || 0) < (tightest.bucket.remaining_percent || 0)) {
+        tightest = { key, title: QUOTA_BUCKET_TITLES[key], bucket: acc[key] };
+      }
+    }
+    return tightest;
+  }
+  if (preferredKey && QUOTA_BUCKET_TITLES[preferredKey] && acc[preferredKey]) {
+    return {
+      key: preferredKey,
+      title: QUOTA_BUCKET_TITLES[preferredKey],
+      bucket: acc[preferredKey]
+    };
+  }
+  for (const key of fallbackOrder) {
+    if (acc[key]) {
+      return {
+        key,
+        title: QUOTA_BUCKET_TITLES[key],
+        bucket: acc[key]
+      };
+    }
+  }
+  return null;
+}
+
+let lastObservedCockpitEmail = "";
+let lastObservedCockpitEpoch = 0;
+let lastCockpitQuotaFetchedAt = 0;
+let cockpitQuotaInFlight = null;
+
+function observeCockpitAccountChange(data) {
+  const email = String(data?.current_account?.email || "").trim().toLowerCase();
+  if (!email) return;
+  const prev = lastObservedCockpitEmail;
+  lastObservedCockpitEmail = email;
+  if (prev && prev !== email && typeof loadModelCatalog === "function") {
+    loadModelCatalog(true);
+  }
+}
+
+function applyCockpitQuotaSnapshot(data, opts = {}) {
+  if (!data || typeof data !== "object") return false;
+  const incomingEpoch = Number(data.account_epoch || 0) || 0;
+  if (incomingEpoch > 0 && lastObservedCockpitEpoch > 0 && incomingEpoch < lastObservedCockpitEpoch) {
+    return false;
+  }
+  if (incomingEpoch > lastObservedCockpitEpoch) {
+    lastObservedCockpitEpoch = incomingEpoch;
+  }
+  lastCockpitQuotaFetchedAt = Date.now();
+  currentCockpitQuotas = data;
+  observeCockpitAccountChange(data);
+  renderQuotaStatusBar(data);
+  renderQuotaSheet(data);
+  if (typeof updateModelSwitchUI === "function") updateModelSwitchUI();
+  if (!opts.fromBroadcast) {
+    window.MgyEventsBus?.broadcastAux?.("quota_snapshot", data);
+  }
+  return true;
+}
+
+window.onSharedCockpitQuotaSnapshot = function onSharedCockpitQuotaSnapshot(data) {
+  applyCockpitQuotaSnapshot(data, { fromBroadcast: true });
+};
+
+function scheduleFollowerQuotaFallback() {
+  if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+  const baselineAt = lastCockpitQuotaFetchedAt;
+  setTimeout(() => {
+    if (document.visibilityState === "visible" && lastCockpitQuotaFetchedAt <= baselineAt) {
+      fetchCockpitQuotas(false);
+    }
+  }, 1200);
+}
+
+window.onGatewayAccountSwitched = function onGatewayAccountSwitched(account, opts = {}) {
+  const incomingEpoch = Number(account?.epoch || 0) || 0;
+  if (incomingEpoch > lastObservedCockpitEpoch) {
+    lastObservedCockpitEpoch = incomingEpoch;
+  }
+  if (typeof loadModelCatalog === "function") {
+    loadModelCatalog(true);
+  }
+  if (opts.isLeader === false) {
+    scheduleFollowerQuotaFallback();
+  } else {
+    fetchCockpitQuotas(false);
+  }
+};
+
+window.onGatewayQuotaChanged = function onGatewayQuotaChanged(account, opts = {}) {
+  const incomingEpoch = Number(account?.epoch || 0) || 0;
+  if (incomingEpoch > lastObservedCockpitEpoch) {
+    lastObservedCockpitEpoch = incomingEpoch;
+  }
+  if (opts.isLeader === false) {
+    scheduleFollowerQuotaFallback();
+  } else {
+    fetchCockpitQuotas(false);
+  }
+};
+
+let isLazyQuotaRefreshing = false;
+
+async function triggerLazyBackupRefresh() {
+  if (isLazyQuotaRefreshing) return;
+  isLazyQuotaRefreshing = true;
+  const initialUpdatedAt = currentCockpitQuotas?.updated_at || 0;
+  try {
+    const refreshResp = await fetch("/api/v1/cockpit/refresh?mode=lazy", { method: "POST" }).catch(() => null);
+    if (!refreshResp || !refreshResp.ok) return;
+    const directData = await refreshResp.json().catch(() => null);
+    if (!directData) return;
+
+    applyCockpitQuotaSnapshot(directData);
+
+    // Only poll briefly when gateway reports background backup refresh is still running.
+    if (directData.refresh_status !== "in_flight") {
+      return;
+    }
+
+    const startTime = Date.now();
+    while (Date.now() - startTime < 30000) {
+      const sheet = document.getElementById("sheet-quota");
+      if (!sheet || sheet.classList.contains("hidden")) break;
+      await new Promise((r) => setTimeout(r, 2500));
+      const pResp = await fetch("/api/v1/cockpit/quotas").catch(() => null);
+      if (pResp && pResp.ok) {
+        const pData = await pResp.json().catch(() => null);
+        if (pData && pData.updated_at > Math.max(initialUpdatedAt, directData.updated_at || 0)) {
+          applyCockpitQuotaSnapshot(pData);
+          return;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[CockpitQuota] Lazy backup refresh failed:", err);
+  } finally {
+    isLazyQuotaRefreshing = false;
+  }
+}
+
+async function fetchCockpitQuotas(isManual = false) {
+  if (!isManual && cockpitQuotaInFlight) {
+    return cockpitQuotaInFlight;
+  }
+  const run = (async () => {
+    const refreshBtn = document.getElementById("btn-quota-refresh");
+    const refreshIcon = refreshBtn ? refreshBtn.querySelector(".refresh-icon") : null;
+    if (isManual && refreshIcon) {
+      refreshIcon.classList.add("spinning");
+    }
+
+    try {
+      if (isManual) {
+        const initialUpdatedAt = currentCockpitQuotas?.updated_at || 0;
+        const refreshResp = await fetch("/api/v1/cockpit/refresh?mode=manual", { method: "POST" }).catch(() => null);
+        if (refreshResp && refreshResp.ok) {
+          const directData = await refreshResp.json().catch(() => null);
+          if (directData) {
+            applyCockpitQuotaSnapshot(directData);
+            if (directData.refresh_status && directData.refresh_status !== "in_flight") {
+              return;
+            }
+            if (!directData.refresh_status && directData.updated_at > initialUpdatedAt) {
+              return;
+            }
+          }
+        }
+        // Poll for up to 20s if background batch refresh across accounts takes longer
+        const startTime = Date.now();
+        while (Date.now() - startTime < 20000) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const pResp = await fetch("/api/v1/cockpit/quotas").catch(() => null);
+          if (pResp && pResp.ok) {
+            const pData = await pResp.json().catch(() => null);
+            if (pData && pData.updated_at > initialUpdatedAt) {
+              applyCockpitQuotaSnapshot(pData);
+              return;
+            }
+          }
+        }
+      }
+      const resp = await fetch("/api/v1/cockpit/quotas");
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      applyCockpitQuotaSnapshot(data);
+    } catch (err) {
+      console.warn("[CockpitQuota] Failed to fetch quotas:", err);
+      const statusDesc = document.getElementById("quota-status-desc");
+      if (statusDesc && !currentCockpitQuotas) {
+        statusDesc.textContent = "未能连接 Cockpit";
+      }
+    } finally {
+      if (refreshIcon) {
+        refreshIcon.classList.remove("spinning");
+      }
+    }
+  })();
+
+  if (!isManual) {
+    cockpitQuotaInFlight = run;
+    run.finally(() => {
+      if (cockpitQuotaInFlight === run) cockpitQuotaInFlight = null;
+    });
+  }
+  return run;
+}
+
+function getQuotaStatusClass(percent) {
+  if (percent >= 50) return "good";
+  if (percent > 20) return "warning";
+  return "danger";
+}
+
+function formatResetClockTime(isoStr) {
+  if (!isoStr) return "";
+  try {
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return "";
+    const hours = String(d.getHours()).padStart(2, '0');
+    const minutes = String(d.getMinutes()).padStart(2, '0');
+    return `(${hours}:${minutes})`;
+  } catch (e) {
+    return "";
+  }
+}
+
+function formatResetDateTime(isoStr) {
+  if (!isoStr) return "";
+  try {
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return "";
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    const hours = String(d.getHours()).padStart(2, '0');
+    const minutes = String(d.getMinutes()).padStart(2, '0');
+    return `(${month}/${day} ${hours}:${minutes})`;
+  } catch (e) {
+    return "";
+  }
+}
+
+function getQuotaResetDisplayText(bucket) {
+  if (!bucket || !bucket.reset_friendly) return "配额充足";
+  const friendly = bucket.reset_friendly;
+  if (friendly === "已就绪" || friendly === "未知" || friendly === "配额充足" || friendly === "就绪") {
+    return friendly;
+  }
+  const dateTime = formatResetDateTime(bucket.reset_time);
+  if (dateTime) {
+    return `${friendly} ${dateTime}`;
+  }
+  return friendly;
+}
+
+function maybeRefreshNewChatLaunchpadFromQuota() {
+  if (typeof window.refreshNewChatLaunchpad !== "function") return;
+  if (window.location.hash !== "#draft") return;
+  const chatInput = document.getElementById("chat-input");
+  if (chatInput && (chatInput.value.trim().length > 0 || document.activeElement === chatInput)) {
+    return;
+  }
+  window.refreshNewChatLaunchpad({ fromBackground: true });
+}
+
+function renderQuotaStatusBar(data) {
+  if (!data) return;
+  const current = data.current_account || (data.accounts && data.accounts[0]);
+  const statusBar = document.getElementById("quota-status-bar");
+  if (!current) {
+    if (statusBar) statusBar.style.display = "none";
+    return;
+  }
+
+  const resolved = resolveAccountQuotaDisplay(current, selectedQuotaBucket);
+  if (!resolved) {
+    if (statusBar) statusBar.style.display = "none";
+    return;
+  }
+  const metric = resolved.bucket;
+  const isWeekly = resolved.key === "gemini_weekly" || resolved.key === "claude_weekly";
+  const titleText = isWeekly
+    ? (resolved.key === "gemini_weekly" ? "Gemini" : "Claude")
+    : resolved.title;
+  if (statusBar) statusBar.style.display = "";
+
+  const nameEl = statusBar.querySelector(".quota-metric-name");
+  if (nameEl) nameEl.textContent = titleText;
+
+  const percentEl = document.getElementById("quota-status-percent");
+  const fillEl = document.getElementById("quota-status-fill");
+  const descEl = document.getElementById("quota-status-desc");
+
+  const pct = metric.remaining_percent;
+  const statusClass = getQuotaStatusClass(pct);
+
+  const boltEl = document.getElementById("quota-bolt-icon");
+  if (boltEl) boltEl.setAttribute("class", `quota-bolt-icon ${statusClass === "good" ? "" : statusClass}`);
+  if (percentEl) percentEl.textContent = `${pct.toFixed(1)}%`;
+  if (fillEl) {
+    fillEl.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    fillEl.className = `quota-progress-fill fill-${statusClass}`;
+  }
+  if (descEl) {
+    const resetTxt = metric.reset_friendly || "就绪";
+    const dateTime = formatResetDateTime(metric.reset_time);
+    let displayText = resetTxt;
+    if (isWeekly) {
+      displayText = dateTime || (resetTxt === "就绪" || resetTxt === "已就绪" || resetTxt === "未知" ? resetTxt : "");
+    } else if (resetTxt !== "就绪" && resetTxt !== "已就绪" && resetTxt !== "未知") {
+      if (dateTime) {
+        displayText = `${resetTxt} ${dateTime}`;
+      }
+    }
+    descEl.textContent = displayText;
+  }
+  maybeRefreshNewChatLaunchpadFromQuota();
+}
+
+let isCockpitEmailMasked = localStorage.getItem("cockpit_email_masked") === "true";
+
+window.applyRemoteCockpitPrefs = function (prefs) {
+  if (!prefs || typeof prefs !== "object") return;
+  let changed = false;
+  if (typeof prefs.selectedQuotaBucket === "string" && QUOTA_BUCKET_TITLES[prefs.selectedQuotaBucket] && selectedQuotaBucket !== prefs.selectedQuotaBucket) {
+    selectedQuotaBucket = prefs.selectedQuotaBucket;
+    try { localStorage.setItem(QUOTA_BUCKET_KEY, selectedQuotaBucket); } catch (_) {}
+    changed = true;
+  }
+  if (typeof prefs.cockpitEmailMasked === "boolean" && isCockpitEmailMasked !== prefs.cockpitEmailMasked) {
+    isCockpitEmailMasked = prefs.cockpitEmailMasked;
+    try { localStorage.setItem("cockpit_email_masked", isCockpitEmailMasked ? "true" : "false"); } catch (_) {}
+    document.getElementById("btn-quota-mask")?.classList.toggle("active", isCockpitEmailMasked);
+    changed = true;
+  }
+  if (changed && currentCockpitQuotas) {
+    renderQuotaStatusBar(currentCockpitQuotas);
+    renderQuotaSheet(currentCockpitQuotas);
+  }
+};
+
+function maskEmail(email) {
+  if (!email || typeof email !== "string") return email;
+  const atIdx = email.indexOf("@");
+  if (atIdx <= 0) return email;
+  const local = email.slice(0, atIdx);
+  const domain = email.slice(atIdx + 1);
+
+  const maskPart = (str) => {
+    if (str.length <= 1) return str + "*";
+    if (str.length === 2) return str[0] + "*" + str[1];
+    return str[0] + "*".repeat(str.length - 2) + str[str.length - 1];
+  };
+
+  const dotIdx = domain.lastIndexOf(".");
+  if (dotIdx > 0) {
+    const domainName = domain.slice(0, dotIdx);
+    const domainExt = domain.slice(dotIdx);
+    return `${maskPart(local)}@${maskPart(domainName)}${domainExt}`;
+  }
+  return `${maskPart(local)}@${maskPart(domain)}`;
+}
+
+function getTierBadgeHtml(tier) {
+  if (!tier || typeof tier !== "string") return "";
+  const norm = tier.trim().toUpperCase();
+  if (norm === "ULTRA") {
+    return `<span class="quota-tier-badge ultra">ULTRA</span>`;
+  }
+  if (norm === "PRO") {
+    return `<span class="quota-tier-badge pro">PRO</span>`;
+  }
+  if (norm === "FREE") {
+    return `<span class="quota-tier-badge free">FREE</span>`;
+  }
+  return "";
+}
+
+function calculateQuotaPace(title, bucket, tier) {
+  if (!bucket || !bucket.reset_time) return null;
+  const resetDate = new Date(bucket.reset_time);
+  const remainingMillis = resetDate.getTime() - Date.now();
+  if (isNaN(remainingMillis) || remainingMillis <= 0) return null;
+  const lowerTitle = (title || "").toLowerCase();
+  let is5h = false;
+  if (lowerTitle.includes("carbon")) {
+    is5h = false;
+  } else if (lowerTitle.includes("argon")) {
+    const isUltra = (tier && typeof tier === "string") && tier.toUpperCase().includes("ULTRA");
+    is5h = isUltra;
+  } else if (lowerTitle.includes("5h")) {
+    is5h = true;
+  } else {
+    is5h = false;
+  }
+  const totalMillis = is5h ? 5 * 3600 * 1000 : 7 * 24 * 3600 * 1000;
+  const windowLabel = is5h ? "5小时" : "7天";
+  const expectedRemaining = Math.min(100, Math.max(0, (remainingMillis / totalMillis) * 100));
+  const actualRemaining = Math.min(100, Math.max(0, bucket.remaining_percent || 0));
+  const used = Math.min(100, Math.max(0, 100 - actualRemaining));
+  const expectedUsed = Math.min(100, Math.max(0, 100 - expectedRemaining));
+  const delta = actualRemaining - expectedRemaining;
+  const isOver = delta < -1.0;
+  const deltaAbsStr = Math.abs(delta).toFixed(1) + "%";
+  const status = isOver ? `消耗偏快 (-${deltaAbsStr})` : (Math.abs(delta) <= 1.0 ? `匀速正常 (±${deltaAbsStr})` : `节奏充裕 (+${deltaAbsStr})`);
+
+  return {
+    actualRemaining,
+    expectedRemaining,
+    used,
+    expectedUsed,
+    delta,
+    isOver,
+    status,
+    windowLabel
+  };
+}
+
+const WEEKLY_PACE_CURSOR_KEY = "mgy.weeklyPaceCursorEnabled";
+function isWeeklyPaceCursorEnabled() {
+  if (window.CompactModePrefs && typeof window.CompactModePrefs.shouldShowWeeklyPaceCursor === "function") {
+    return window.CompactModePrefs.shouldShowWeeklyPaceCursor();
+  }
+  try { return localStorage.getItem(WEEKLY_PACE_CURSOR_KEY) !== "0"; } catch (_) { return true; }
+}
+
+function renderPacedMetricBox(title, titleClass, bucket, tier, options = {}) {
+  const { bucketKey = "", isSelectable = false, isSelected = false } = options;
+  const pace = isWeeklyPaceCursorEnabled() ? calculateQuotaPace(title, bucket, tier) : null;
+  const remaining = bucket.remaining_percent || 0;
+  const width = Math.min(100, Math.max(0, remaining));
+  const statusClass = getQuotaStatusClass(remaining);
+  let cursorHtml = "";
+  let paceTooltip = "";
+  if (pace) {
+    const tr = (s) => (typeof t === "function" ? t(s) : s);
+    const statusLoc = tr(pace.status);
+    const winLoc = window.I18n?.isZhHant?.()
+      ? (pace.windowLabel === "5小时" ? "5小時" : "7天")
+      : (window.I18n?.isZhHans?.()
+          ? pace.windowLabel
+          : (window.I18n?.isJa?.()
+              ? (pace.windowLabel === "5小时" ? "5時間" : "7日間")
+              : (window.I18n?.isTr?.()
+                  ? (pace.windowLabel === "5小时" ? "5 sa" : "7 gün")
+                  : (pace.windowLabel === "5小时" ? "5h" : "7d"))));
+    if (window.I18n?.isZhHant?.()) {
+      paceTooltip = `\n• 消耗節奏：${statusLoc}\n• 已使用：${pace.used.toFixed(1)}% (${winLoc}均速應耗 ${pace.expectedUsed.toFixed(1)}%)\n• 理論應剩：${pace.expectedRemaining.toFixed(1)}% (白色游標位置)`;
+      cursorHtml = `<div class="weekly-pace-cursor ${pace.isOver ? "over-pacing" : ""}" style="left: ${pace.expectedRemaining.toFixed(1)}%;" title="${winLoc}均速基準線: ${pace.expectedRemaining.toFixed(1)}%"></div>`;
+    } else if (window.I18n?.isZhHans?.()) {
+      paceTooltip = `\n• 消耗节奏：${pace.status}\n• 已使用：${pace.used.toFixed(1)}% (${pace.windowLabel}匀速应耗 ${pace.expectedUsed.toFixed(1)}%)\n• 理论应剩：${pace.expectedRemaining.toFixed(1)}% (白色游标位置)`;
+      cursorHtml = `<div class="weekly-pace-cursor ${pace.isOver ? "over-pacing" : ""}" style="left: ${pace.expectedRemaining.toFixed(1)}%;" title="${pace.windowLabel}匀速基准线: ${pace.expectedRemaining.toFixed(1)}%"></div>`;
+    } else if (window.I18n?.isJa?.()) {
+      paceTooltip = `\n• 消費ペース：${statusLoc}\n• 使用済み：${pace.used.toFixed(1)}% (${winLoc}均等ペース目安 ${pace.expectedUsed.toFixed(1)}%)\n• 理論残量：${pace.expectedRemaining.toFixed(1)}% (白マーカー位置)`;
+      cursorHtml = `<div class="weekly-pace-cursor ${pace.isOver ? "over-pacing" : ""}" style="left: ${pace.expectedRemaining.toFixed(1)}%;" title="${winLoc}均等ペース基準線: ${pace.expectedRemaining.toFixed(1)}%"></div>`;
+    } else if (window.I18n?.isTr?.()) {
+      paceTooltip = `\n• Tüketim hızı: ${statusLoc}\n• Kullanılan: %${pace.used.toFixed(1)} (${winLoc} dengeli hedef: %${pace.expectedUsed.toFixed(1)})\n• Beklenen kalan: %${pace.expectedRemaining.toFixed(1)} (beyaz işaret)`;
+      cursorHtml = `<div class="weekly-pace-cursor ${pace.isOver ? "over-pacing" : ""}" style="left: ${pace.expectedRemaining.toFixed(1)}%;" title="${winLoc} dengeli hız çizgisi: %${pace.expectedRemaining.toFixed(1)}"></div>`;
+    } else {
+      paceTooltip = `\n• Pace: ${statusLoc}\n• Used: ${pace.used.toFixed(1)}% (${winLoc} even-pace target ${pace.expectedUsed.toFixed(1)}%)\n• Expected remaining: ${pace.expectedRemaining.toFixed(1)}% (white marker)`;
+      cursorHtml = `<div class="weekly-pace-cursor ${pace.isOver ? "over-pacing" : ""}" style="left: ${pace.expectedRemaining.toFixed(1)}%;" title="${winLoc} even-pace baseline: ${pace.expectedRemaining.toFixed(1)}%"></div>`;
+    }
+  }
+  const resetText = getQuotaResetDisplayText(bucket);
+  let estTooltip = "";
+  if (bucket && ((bucket.est_cycle_used_tokens || 0) > 0 || bucket.est_reliable)) {
+    const usedStr = formatTokensCompact(bucket.est_cycle_used_tokens || 0);
+    const remStr = bucket.est_reliable && (bucket.est_remaining_tokens || 0) > 0
+      ? formatTokensCompact(bucket.est_remaining_tokens)
+      : "";
+    if (window.I18n?.isZhHant?.()) {
+      estTooltip = `\n• 本週期觀測已耗：~${usedStr}` + (remStr ? `\n• 本週期估算約剩：~${remStr}` : "");
+    } else if (window.I18n?.isZhHans?.()) {
+      estTooltip = `\n• 本周期观测已耗：~${usedStr}` + (remStr ? `\n• 本周期估算约剩：~${remStr}` : "");
+    } else if (window.I18n?.isJa?.()) {
+      estTooltip = `\n• 今周期の観測消費量：~${usedStr}` + (remStr ? `\n• 残り推定トークン：~${remStr}` : "");
+    } else if (window.I18n?.isTr?.()) {
+      estTooltip = `\n• Bu döngüde gözlenen kullanım: ~${usedStr}` + (remStr ? `\n• Tahmini kalan: ~${remStr}` : "");
+    } else {
+      estTooltip = `\n• Observed cycle used: ~${usedStr}` + (remStr ? `\n• Estimated remaining: ~${remStr}` : "");
+    }
+  }
+  const fullTitle = `${resetText}${paceTooltip}${estTooltip}`;
+  const extraClasses = [
+    isSelectable ? "is-selectable" : "",
+    isSelected ? "is-selected" : ""
+  ].filter(Boolean).join(" ");
+  const keyAttr = bucketKey ? ` data-bucket-key="${escapeHtml(bucketKey)}"` : "";
+
+  return `
+    <div class="metric-box metric-box-weekly ${extraClasses}"${keyAttr} title="${escapeHtml(fullTitle)}">
+      <div class="metric-box-header">
+        <span class="metric-box-title ${titleClass}">${escapeHtml(title)}</span>
+        <span class="metric-box-value ${statusClass}">${remaining.toFixed(1)}%</span>
+      </div>
+      <div class="metric-mini-track weekly-track">
+        <div class="metric-mini-fill ${statusClass}" style="width: ${width}%;"></div>
+        ${cursorHtml}
+      </div>
+      <span class="metric-box-reset" title="${escapeHtml(fullTitle)}">${escapeHtml(resetText)}</span>
+    </div>
+  `;
+}
+
+function analyzeBankedResetBuckets(bucketIds) {
+  let hasG5 = false;
+  let hasGW = false;
+  let hasC5 = false;
+  let hasCW = false;
+  let hasArgon = false;
+  const extras = [];
+  const seenExtras = new Set();
+
+  if (Array.isArray(bucketIds)) {
+    for (const raw of bucketIds) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) continue;
+      const norm = trimmed.toLowerCase().replace(/_/g, "-");
+      if (norm === "gemini-5h") {
+        hasG5 = true;
+      } else if (norm === "gemini-weekly") {
+        hasGW = true;
+      } else if (norm === "3p-5h" || norm === "claude-5h") {
+        hasC5 = true;
+      } else if (norm === "3p-weekly" || norm === "claude-weekly") {
+        hasCW = true;
+      } else if (norm.includes("argon")) {
+        hasArgon = true;
+      } else if (!seenExtras.has(trimmed)) {
+        seenExtras.add(trimmed);
+        extras.push(trimmed);
+      }
+    }
+  }
+
+  const tr = (s) => (typeof t === "function" ? t(s) : s);
+  const hasAnyKnown = hasG5 || hasGW || hasC5 || hasCW || hasArgon;
+  let pills = [];
+  let sortRank = 2;
+
+  if ((!hasAnyKnown && extras.length === 0) || (hasG5 && hasGW && hasC5 && hasCW)) {
+    pills = [tr("全部额度"), tr("5h + 周限")];
+    sortRank = 0;
+  } else if (hasG5 && hasC5 && !hasGW && !hasCW) {
+    pills = [tr("全模型"), tr("仅 5h")];
+    sortRank = 1;
+  } else if (hasGW && hasCW && !hasG5 && !hasC5) {
+    pills = [tr("全模型"), tr("仅周限")];
+    sortRank = 1;
+  } else if (hasG5 && hasGW && !hasC5 && !hasCW) {
+    pills = ["Gemini", tr("5h + 周限")];
+    sortRank = 1;
+  } else if (hasC5 && hasCW && !hasG5 && !hasGW) {
+    pills = ["Claude", tr("5h + 周限")];
+    sortRank = 1;
+  } else {
+    if (hasG5) pills.push("Gemini · 5h");
+    if (hasGW) pills.push(tr("Gemini Weekly"));
+    if (hasC5) pills.push("Claude · 5h");
+    if (hasCW) pills.push(tr("Claude Weekly"));
+  }
+  if (hasArgon) pills.push("Argon");
+  if (extras.length > 0) pills.push(...extras);
+  return { pills, sortRank };
+}
+
+function formatBankedResetExpire(isoStr) {
+  if (!isoStr) return { text: "", expiringSoon: false, expired: false, ms: null };
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return { text: "", expiringSoon: false, expired: false, ms: null };
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mmdd = `${mm}/${dd}`;
+  const ms = d.getTime();
+  const remMs = ms - Date.now();
+  const expired = remMs <= 0;
+  const expiringSoon = !expired && remMs > 0 && remMs <= 24 * 3600 * 1000;
+  const tpl = expiringSoon ? "{date} 临期" : "{date} 过期";
+  const text = typeof t === "function"
+    ? t(tpl, { date: mmdd })
+    : (expiringSoon ? `${mmdd} 临期` : `${mmdd} 过期`);
+  return { text, expiringSoon, expired, ms };
+}
+
+function renderBankedResetsSection(acc) {
+  const rawList = Array.isArray(acc?.banked_resets)
+    ? acc.banked_resets.filter((c) => c && Number(c.remaining_count || 0) > 0)
+    : [];
+  if (rawList.length === 0) return "";
+  const tr = (s) => (typeof t === "function" ? t(s) : s);
+
+  const items = rawList.map((card) => {
+    const title = (card.display_label && String(card.display_label).trim())
+      ? String(card.display_label).trim()
+      : tr("重置卡");
+    const count = Number(card.remaining_count || 0);
+    const reason = String(card.ineligible_reason || "").trim().toUpperCase();
+    const exp = formatBankedResetExpire(card.expire_time);
+    const isExpired = exp.expired || reason.includes("EXPIRED");
+    const effectiveClaimable = Boolean(card.claimable) && !isExpired;
+    const isExpiringSoon = !isExpired && exp.expiringSoon;
+    const isReadySoon = effectiveClaimable && isExpiringSoon;
+    const statusText = isExpired
+      ? tr("已过期")
+      : (effectiveClaimable
+          ? tr("可核销")
+          : (reason.includes("USAGE_BELOW_THRESHOLD")
+              ? tr("未达阈值")
+              : (reason.includes("PLAN_MANAGER_ONLY") ? tr("仅方案管理员") : tr("暂不可用"))));
+    const scope = analyzeBankedResetBuckets(card.bucket_ids);
+    const tier = effectiveClaimable ? 0 : (isExpired ? 2 : 1);
+    return {
+      resetId: String(card.reset_id || ""),
+      title,
+      count,
+      exp,
+      effectiveClaimable,
+      isExpiringSoon,
+      isReadySoon,
+      statusText,
+      scope,
+      tier,
+    };
+  });
+
+  items.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    const aMs = a.exp.ms;
+    const bMs = b.exp.ms;
+    if (aMs !== null && bMs !== null && aMs !== bMs) return aMs - bMs;
+    if (aMs !== null && bMs === null) return -1;
+    if (aMs === null && bMs !== null) return 1;
+    if (a.scope.sortRank !== b.scope.sortRank) return a.scope.sortRank - b.scope.sortRank;
+    return a.resetId.localeCompare(b.resetId);
+  });
+
+  const clockSvg = `<svg class="quota-banked-reset-clock" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 14"></polyline></svg>`;
+
+  const rowsHtml = items.map((item) => {
+    const stateClass = item.isReadySoon
+      ? "is-ready-soon"
+      : (item.effectiveClaimable ? "is-claimable" : "");
+    const expireHtml = item.exp.text
+      ? `<span class="quota-banked-reset-expire ${item.isExpiringSoon ? "is-soon" : ""}">${item.isExpiringSoon ? clockSvg : ""}${escapeHtml(item.exp.text)}</span>`
+      : "";
+    const pillsHtml = item.scope.pills.length > 0
+      ? `<div class="quota-banked-reset-pills">${item.scope.pills.map((p, idx) => `<span class="quota-banked-reset-pill ${idx === 0 ? "is-primary" : ""}">${escapeHtml(p)}</span>`).join("")}</div>`
+      : "";
+
+    return `
+      <div class="quota-banked-reset-ticket ${stateClass}">
+        <div class="quota-banked-reset-body">
+          <div class="quota-banked-reset-head">
+            <span class="quota-banked-reset-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</span>
+            ${expireHtml}
+          </div>
+          ${pillsHtml}
+        </div>
+        <div class="quota-banked-reset-stub">
+          <span class="quota-banked-reset-count">×${item.count}</span>
+          <span class="quota-banked-reset-status">${escapeHtml(item.statusText)}</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  return `<div class="quota-banked-resets">${rowsHtml}</div>`;
+}
+
+function buildAccountQuotaCard(acc, isCurrent) {
+  const g5h = acc.gemini_5h || { remaining_percent: 0, reset_friendly: "未知" };
+  const gWk = acc.gemini_weekly || { remaining_percent: 0, reset_friendly: "未知" };
+  const c5h = acc.claude_5h || { remaining_percent: 0, reset_friendly: "未知" };
+  const cWk = acc.claude_weekly || { remaining_percent: 0, reset_friendly: "未知" };
+
+  const card = document.createElement("div");
+  card.className = `quota-account-card ${isCurrent ? "current-account-card" : ""}`;
+
+  const displayEmail = isCockpitEmailMasked ? maskEmail(acc.email) : acc.email;
+  const tierBadgeHtml = getTierBadgeHtml(acc.subscription_tier);
+  const switchBtnHtml = (!isCurrent && isCockpitSwitchEnabled())
+    ? `<button class="quota-switch-btn" data-id="${escapeHtml(acc.id)}" data-email="${escapeHtml(acc.email)}">切换</button>`
+    : "";
+
+  const isFree = isFreeAccount(acc);
+  const resolvedSelected = isCurrent ? resolveAccountQuotaDisplay(acc, selectedQuotaBucket) : null;
+  const selectedKey = resolvedSelected ? resolvedSelected.key : null;
+
+  const boxOptions = (bucketKey) => ({
+    bucketKey,
+    isSelectable: isCurrent,
+    isSelected: isCurrent && selectedKey === bucketKey
+  });
+
+  const metricsHtml = isFree ? `
+      <!-- 1. Left: Gemini · Weekly -->
+      ${renderPacedMetricBox("Gemini · Weekly", "gemini", gWk, acc.subscription_tier, boxOptions("gemini_weekly"))}
+
+      <!-- 2. Right: Claude · Weekly -->
+      ${renderPacedMetricBox("Claude · Weekly", "claude", cWk, acc.subscription_tier, boxOptions("claude_weekly"))}
+  ` : `
+      <!-- Row 1: Gemini (5h in left, Weekly in right) -->
+      ${renderPacedMetricBox("Gemini · 5h", "gemini", g5h, acc.subscription_tier, boxOptions("gemini_5h"))}
+      ${renderPacedMetricBox("Gemini · Weekly", "gemini", gWk, acc.subscription_tier, boxOptions("gemini_weekly"))}
+
+      <!-- Row 2: Claude (5h in left, Weekly in right) -->
+      ${renderPacedMetricBox("Claude · 5h", "claude", c5h, acc.subscription_tier, boxOptions("claude_5h"))}
+      ${renderPacedMetricBox("Claude · Weekly", "claude", cWk, acc.subscription_tier, boxOptions("claude_weekly"))}
+  `;
+
+  card.innerHTML = `
+    <div class="quota-card-header">
+      <div class="quota-card-identity">
+        <span class="quota-account-email" title="${escapeHtml(acc.email)}">${escapeHtml(displayEmail)}</span>
+        ${tierBadgeHtml}
+      </div>
+      ${isCurrent ? `<span class="quota-active-tag"><i class="quota-active-dot"></i>使用中</span>` : switchBtnHtml}
+    </div>
+
+    <div class="quota-metrics-grid">
+      ${metricsHtml}
+    </div>
+    ${renderBankedResetsSection(acc)}
+  `;
+
+  if (isCurrent) {
+    card.querySelectorAll(".metric-box.is-selectable").forEach((boxEl) => {
+      boxEl.addEventListener("click", () => {
+        const key = boxEl.getAttribute("data-bucket-key");
+        if (!key || !QUOTA_BUCKET_TITLES[key] || selectedQuotaBucket === key) return;
+        selectedQuotaBucket = key;
+        localStorage.setItem(QUOTA_BUCKET_KEY, key);
+        window.MgyUIPrefsSync?.patch?.({ selectedQuotaBucket: key });
+        if (currentCockpitQuotas) {
+          renderQuotaStatusBar(currentCockpitQuotas);
+          renderQuotaSheet(currentCockpitQuotas);
+        }
+      });
+    });
+  }
+
+  if (!isCurrent && isCockpitSwitchEnabled()) {
+    const switchBtn = card.querySelector(".quota-switch-btn");
+    if (switchBtn) {
+      switchBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        switchCockpitAccount(acc.id, acc.email, switchBtn);
+      });
+    }
+  }
+
+  return card;
+}
+
+async function switchCockpitAccount(accountId, accountEmail, btn) {
+  if (!accountId) return;
+  const label = accountEmail || accountId;
+  const switchConfirm = typeof t === "function"
+    ? t("切换到 " + label + " 将关闭并重启电脑上的 Antigravity，是否继续？")
+    : ("切换到 " + label + " 将关闭并重启电脑上的 Antigravity，是否继续？");
+  if (!(await window.MgyDialog.confirm(switchConfirm, { destructive: true }))) {
+    return;
+  }
+  const originalText = btn ? btn.textContent : "切换";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "切换中...";
+    btn.classList.add("switching");
+  }
+
+  const lastUpEl = document.getElementById("quota-last-updated");
+  const prevSubtitle = lastUpEl ? lastUpEl.textContent : "";
+  if (lastUpEl) {
+    lastUpEl.textContent = "正在切换账号...";
+  }
+
+  try {
+    const resp = await fetch("/api/v1/cockpit/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account_id: accountId }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) {
+      throw new Error(data.error || ("HTTP " + resp.status));
+    }
+    if (lastUpEl) {
+      lastUpEl.textContent = "切换成功，正在刷新...";
+    }
+    await new Promise((r) => setTimeout(r, 600));
+    await fetchCockpitQuotas(false);
+    if (typeof loadModelCatalog === "function") {
+      await loadModelCatalog(true);
+    }
+  } catch (err) {
+    console.error("[Cockpit] Switch failed:", err);
+    window.MgyDialog?.alert(typeof t === "function" ? t("切换账号失败: " + err.message) : "切换账号失败: " + err.message);
+    if (lastUpEl) {
+      lastUpEl.textContent = prevSubtitle;
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = originalText;
+      btn.classList.remove("switching");
+    }
+  }
+}
+
+function renderQuotaSheet(data) {
+  if (!data) return;
+
+  const footerEl = document.getElementById("quota-footer");
+  if (footerEl && data.updated_at) {
+    const updatedLabel = typeof t === "function" ? t("配额数据更新于") : "配额数据更新于";
+    footerEl.textContent = `${updatedLabel} ${new Date(data.updated_at).toLocaleTimeString()}`;
+  }
+
+  const autoBtn = document.getElementById("btn-quota-auto-tightest");
+  if (autoBtn) {
+    const isAuto = selectedQuotaBucket === "auto";
+    autoBtn.classList.toggle("active", isAuto);
+    autoBtn.textContent = window.I18n?.pick
+      ? window.I18n.pick("自动最紧", "自動最緊", "Auto Tightest", "自動最小", "Oto En Dar")
+      : (window.I18n?.isZhHant?.() ? "自動最緊" : (window.I18n?.isZhHans?.() ? "自动最紧" : (window.I18n?.isJa?.() ? "自動最小" : (window.I18n?.isTr?.() ? "Oto En Dar" : "Auto Tightest"))));
+  }
+
+  const currentContainer = document.getElementById("quota-current-card");
+  if (currentContainer) {
+    currentContainer.innerHTML = "";
+    if (data.current_account) {
+      currentContainer.appendChild(buildAccountQuotaCard(data.current_account, true));
+    }
+  }
+
+  const otherContainer = document.getElementById("quota-other-list");
+  if (otherContainer) {
+    otherContainer.innerHTML = "";
+    const otherAccounts = (data.accounts || []).filter(
+      (a) => !data.current_account || a.id !== data.current_account.id
+    );
+    const otherHeader = document.getElementById("quota-other-header");
+    if (otherHeader) {
+      otherHeader.textContent = `备用账号 (${otherAccounts.length})`;
+      otherHeader.style.display = otherAccounts.length ? "" : "none";
+    }
+    if (data.cockpit_installed === false) {
+      // Cockpit 未配置:仅有当前账号实时额度,备用账号区域给出安装与配置指引
+      if (otherHeader) {
+        otherHeader.innerHTML = '<span>备用账号</span> <span style="font-size:11px;font-weight:normal;opacity:0.6;margin-left:6px;">多账号联动</span>';
+        otherHeader.style.display = "";
+      }
+      const hint = document.createElement("div");
+      hint.className = "quota-install-hint";
+      hint.style.cssText = "padding:14px;border-radius:14px;background:rgba(128,128,128,.12);font-size:13px;line-height:1.6;";
+      hint.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <div style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:6px;">
+            <span>未检测到 Cockpit Tools</span>
+          </div>
+          <span style="font-size:11px;background:rgba(128,128,128,0.2);padding:2px 6px;border-radius:4px;opacity:0.8;">可选功能</span>
+        </div>
+        <div style="font-size:12px;opacity:0.75;margin-bottom:10px;">
+          <div>• 单账号用户无需配置，当前额度已正常监控。</div>
+          <div>• 若需管理多个 Antigravity 账号并在控制台/手机上一键切号，可配合开源工具 Cockpit Tools 与网关联动。</div>
+        </div>
+        <div style="display:flex;gap:12px;margin-bottom:10px;font-size:12px;flex-wrap:wrap;">
+          <button type="button" class="btn-copy-cockpit-link" style="background:none;border:none;padding:0;color:var(--accent-color, #3b82f6);cursor:pointer;text-decoration:underline;">
+            复制 GitHub 链接
+          </button>
+          <button type="button" class="btn-copy-cockpit-cmd" style="background:none;border:none;padding:0;color:var(--text-secondary, #9ca3af);cursor:pointer;text-decoration:underline;">
+            复制 mgy cockpit 命令
+          </button>
+        </div>
+        <details style="font-size:11px;opacity:0.8;background:rgba(128,128,128,0.08);padding:8px 10px;border-radius:8px;cursor:pointer;">
+          <summary style="font-weight:500;user-select:none;">查看详细配置步骤</summary>
+          <div style="margin-top:6px;line-height:1.5;">
+            <div>1. 下载安装：从 <a href="https://github.com/jlcodes99/cockpit-tools/releases" target="_blank" rel="noopener" style="color:var(--accent-color,#3b82f6);">GitHub Releases</a> 下载 Cockpit Tools 桌面端并登录备用账号；</div>
+            <div>2. 网关联动：在网关宿主机终端运行 <code>mgy cockpit</code>，按回车一键开启 HTTP 报表服务与 Token 并重启；</div>
+            <div>3. 页面刷新：刷新配额面板，即可在此处查看所有账号额度并自由切换。</div>
+          </div>
+        </details>
+      `;
+
+      const copyWithFeedback = async (btn, text, successLabel) => {
+        let ok = false;
+        if (typeof window.copyTextToClipboard === "function") {
+          ok = await window.copyTextToClipboard(text);
+        } else if (navigator.clipboard?.writeText) {
+          try {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+          } catch (_) {}
+        }
+        if (ok) {
+          const originalText = btn.textContent;
+          btn.textContent = successLabel;
+          setTimeout(() => { btn.textContent = originalText; }, 2000);
+        } else {
+          window.showToast?.(typeof t === "function" ? t("复制失败，请手动长按复制") : "复制失败，请手动长按复制");
+        }
+      };
+
+      const linkBtn = hint.querySelector(".btn-copy-cockpit-link");
+      if (linkBtn) {
+        linkBtn.addEventListener("click", () => {
+          copyWithFeedback(linkBtn, "https://github.com/jlcodes99/cockpit-tools", "已复制链接 ✓");
+        });
+      }
+      const cmdBtn = hint.querySelector(".btn-copy-cockpit-cmd");
+      if (cmdBtn) {
+        cmdBtn.addEventListener("click", () => {
+          copyWithFeedback(cmdBtn, "mgy cockpit", "已复制命令 ✓");
+        });
+      }
+      otherContainer.appendChild(hint);
+    } else if (otherAccounts.length === 0) {
+      otherContainer.innerHTML = "";
+    } else {
+      otherAccounts.forEach((acc) => {
+        otherContainer.appendChild(buildAccountQuotaCard(acc, false));
+      });
+    }
+
+    const autoWrap = document.getElementById("quota-auto-switch-wrap");
+    if (autoWrap) {
+      const showAutoSwitch = data.cockpit_installed !== false && otherAccounts.length > 0;
+      autoWrap.classList.toggle("hidden", !showAutoSwitch);
+      if (showAutoSwitch) {
+        loadAndRenderAutoSwitchCard(autoWrap);
+      }
+    }
+  }
+}
+
+let cachedAutoSwitchState = null;
+
+async function loadAndRenderAutoSwitchCard(container, force = false) {
+  if (!container) return;
+  if (!cachedAutoSwitchState || force) {
+    try {
+      const resp = await fetch("/api/v1/cockpit/auto-switch");
+      if (resp.ok) {
+        cachedAutoSwitchState = await resp.json();
+      }
+    } catch (_) {}
+  }
+  renderAutoSwitchCard(container, cachedAutoSwitchState);
+}
+
+function renderAutoSwitchCard(container, state) {
+  if (!container) return;
+  const cfg = state?.config || { enabled: false, target_bucket: "gemini_5h", threshold_percent: 10, wait_until_idle: true };
+  const st = state?.status || { state: "disabled", reason: "" };
+  const p4 = (zhHans, zhHant, en, ja, tr) => window.I18n?.pick
+    ? window.I18n.pick(zhHans, zhHant, en, ja, tr)
+    : (window.I18n?.isZhHant?.() ? zhHant : (window.I18n?.isZhHans?.() ? zhHans : (window.I18n?.isJa?.() ? ja : (window.I18n?.isTr?.() ? (tr || en) : en))));
+  const wasOpen = Boolean(container.querySelector("details")?.open);
+  const titleText = p4("阈值自动切号", "門檻自動切換帳號", "Threshold Auto-Switch", "しきい値自動切替", "Eşik Oto-Geçiş");
+  const statusMap = {
+    watching: p4("监控中", "監控中", "Watching", "監視中", "İzleniyor"),
+    pending_debounce: p4("防抖确认", "防抖確認", "Pending", "確認中", "Beklemede"),
+    cooldown: p4("冷却中", "冷卻中", "Cooldown", "クールダウン", "Bekleme"),
+    waiting_idle: p4("等待空闲", "等待閒置", "Waiting Idle", "待機中", "Boşta Bekliyor"),
+    no_candidates: p4("无可用备号", "無可用備用帳號", "No Backup", "候補なし", "Yedek Yok"),
+    switched: p4("已切换", "已切換", "Switched", "切替済", "Değiştirildi"),
+    error: p4("切换异常", "切換異常", "Error", "エラー", "Hata"),
+    disabled: p4("已关闭", "已關閉", "Off", "オフ", "Kapalı"),
+  };
+  const statusLabel = statusMap[st.state] || statusMap.disabled;
+  const buckets = [
+    ["gemini_5h", "Gemini · 5h"],
+    ["gemini_weekly", "Gemini · Weekly"],
+    ["claude_5h", "Claude · 5h"],
+    ["claude_weekly", "Claude · Weekly"],
+  ];
+  const thresholds = [5, 10, 15, 20, 30];
+
+  container.innerHTML = `
+    <details class="quota-autoswitch-details"${wasOpen ? " open" : ""}>
+      <summary class="quota-autoswitch-summary">
+        <span>${escapeHtml(titleText)}</span>
+        <span class="quota-autoswitch-badge ${cfg.enabled ? "on" : ""}">${escapeHtml(statusLabel)}</span>
+      </summary>
+      <div class="quota-autoswitch-body">
+        <label class="quota-autoswitch-row">
+          <span>${p4("启用阈值自动切换", "啟用門檻自動切換", "Enable Auto-Switch", "自動切替を有効にする", "Eşik oto-geçişini etkinleştir")}</span>
+          <input type="checkbox" class="ios-switch-input" data-as-field="enabled"${cfg.enabled ? " checked" : ""} />
+        </label>
+        <div class="quota-autoswitch-sublabel">${p4("监控额度维度", "監控額度維度", "Monitored Bucket", "監視バケット", "İzlenen Kota Kovası")}</div>
+        <div class="quota-autoswitch-chips">
+          ${buckets.map(([k, lbl]) => `<button type="button" class="quota-as-chip ${cfg.target_bucket === k ? "active" : ""}" data-as-bucket="${k}">${escapeHtml(lbl)}</button>`).join("")}
+        </div>
+        <div class="quota-autoswitch-sublabel">${p4("剩余低于阈值时切换", "剩餘低於門檻時切換", "Switch Below Remaining (%)", "残量しきい値 (%)", "Kalan eşik altına düşünce geç (%)")}</div>
+        <div class="quota-autoswitch-chips">
+          ${thresholds.map((p) => `<button type="button" class="quota-as-chip ${Math.round(cfg.threshold_percent || 10) === p ? "active-warn" : ""}" data-as-thresh="${p}">≤${p}%</button>`).join("")}
+        </div>
+        <label class="quota-autoswitch-row">
+          <span>${p4("仅在空闲时切换", "僅在閒置時切換", "Wait Until Idle", "実行完了まで待機", "Boşta olana kadar bekle")}</span>
+          <input type="checkbox" class="ios-switch-input" data-as-field="wait_until_idle"${cfg.wait_until_idle !== false ? " checked" : ""} />
+        </label>
+        ${st.reason ? `<div class="quota-autoswitch-reason">${escapeHtml(st.reason)}</div>` : ""}
+      </div>
+    </details>
+  `;
+
+  async function patchAutoSwitch(patch) {
+    try {
+      const resp = await fetch("/api/v1/cockpit/auto-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (resp.ok) {
+        cachedAutoSwitchState = await resp.json();
+        renderAutoSwitchCard(container, cachedAutoSwitchState);
+      }
+    } catch (_) {}
+  }
+
+  container.querySelector('[data-as-field="enabled"]')?.addEventListener("change", (e) => {
+    patchAutoSwitch({ enabled: Boolean(e.target.checked) });
+  });
+  container.querySelector('[data-as-field="wait_until_idle"]')?.addEventListener("change", (e) => {
+    patchAutoSwitch({ wait_until_idle: Boolean(e.target.checked) });
+  });
+  container.querySelectorAll("[data-as-bucket]").forEach((btn) => {
+    btn.addEventListener("click", () => patchAutoSwitch({ target_bucket: btn.getAttribute("data-as-bucket") }));
+  });
+  container.querySelectorAll("[data-as-thresh]").forEach((btn) => {
+    btn.addEventListener("click", () => patchAutoSwitch({ threshold_percent: Number(btn.getAttribute("data-as-thresh")) }));
+  });
+}
+
+function switchQuotaSheetTab(targetTab) {
+  const bar = document.getElementById("quota-segmented-bar");
+  const realtimeContent = document.getElementById("quota-tab-realtime");
+  const historyContent = document.getElementById("quota-tab-history");
+  if (bar) {
+    bar.querySelectorAll(".sheet-segment-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-tab") === targetTab);
+    });
+  }
+  if (targetTab === "history") {
+    if (realtimeContent) realtimeContent.classList.add("hidden");
+    if (historyContent) historyContent.classList.remove("hidden");
+    if (currentTokenHistory) {
+      renderTokenHistory(currentTokenHistory);
+    }
+    refreshTokenHistoryIfStale();
+  } else {
+    if (historyContent) historyContent.classList.add("hidden");
+    if (realtimeContent) realtimeContent.classList.remove("hidden");
+    const sheet = document.getElementById("sheet-quota");
+    if (sheet && !sheet.classList.contains("hidden")) {
+      triggerLazyBackupRefresh();
+    }
+  }
+}
+
+function openQuotaSheet(initialTab) {
+  const sheet = document.getElementById("sheet-quota");
+  if (sheet) {
+    sheet.classList.remove("hidden");
+    const effectiveTab = (initialTab === "history" || initialTab === "realtime")
+      ? initialTab
+      : (isTokenHistoryTabVisible() ? "history" : "realtime");
+    if (initialTab === "history" || initialTab === "realtime") {
+      switchQuotaSheetTab(initialTab);
+    }
+    if (currentCockpitQuotas) {
+      renderQuotaSheet(currentCockpitQuotas);
+    }
+    fetchCockpitQuotas(false);
+    if (effectiveTab === "realtime") {
+      triggerLazyBackupRefresh();
+    }
+    if (isTokenHistoryTabVisible()) {
+      refreshTokenHistoryIfStale();
+    }
+  }
+}
+
+function closeQuotaSheet() {
+  const sheet = document.getElementById("sheet-quota");
+  if (sheet) {
+    sheet.classList.add("hidden");
+  }
+}
+
+function initQuotaModule() {
+  const statusBar = document.getElementById("quota-status-bar");
+  if (statusBar) {
+    statusBar.addEventListener("click", openQuotaSheet);
+  }
+
+  const closeBtn = document.getElementById("btn-quota-close");
+  if (closeBtn) {
+    closeBtn.addEventListener("click", closeQuotaSheet);
+  }
+
+  const sheet = document.getElementById("sheet-quota");
+  if (sheet) {
+    sheet.addEventListener("click", (e) => {
+      if (e.target === sheet) {
+        closeQuotaSheet();
+      }
+    });
+  }
+
+  const maskBtn = document.getElementById("btn-quota-mask");
+  if (maskBtn) {
+    if (isCockpitEmailMasked) {
+      maskBtn.classList.add("active");
+    }
+    maskBtn.addEventListener("click", () => {
+      isCockpitEmailMasked = !isCockpitEmailMasked;
+      localStorage.setItem("cockpit_email_masked", isCockpitEmailMasked ? "true" : "false");
+      maskBtn.classList.toggle("active", isCockpitEmailMasked);
+      window.MgyUIPrefsSync?.patch?.({ cockpitEmailMasked: isCockpitEmailMasked });
+      if (currentCockpitQuotas) {
+        renderQuotaSheet(currentCockpitQuotas);
+      }
+    });
+  }
+
+  const autoTightestBtn = document.getElementById("btn-quota-auto-tightest");
+  if (autoTightestBtn) {
+    autoTightestBtn.addEventListener("click", () => {
+      const cur = currentCockpitQuotas?.current_account;
+      selectedQuotaBucket = selectedQuotaBucket === "auto"
+        ? (isFreeAccount(cur) ? "gemini_weekly" : "gemini_5h")
+        : "auto";
+      localStorage.setItem(QUOTA_BUCKET_KEY, selectedQuotaBucket);
+      window.MgyUIPrefsSync?.patch?.({ selectedQuotaBucket });
+      if (currentCockpitQuotas) {
+        renderQuotaStatusBar(currentCockpitQuotas);
+        renderQuotaSheet(currentCockpitQuotas);
+      }
+    });
+  }
+
+  // Initial fetch
+  fetchCockpitQuotas();
+  fetchGlobalBackgroundTasksBar();
+  initQuotaTabs();
+
+  // Periodic poll every 5 minutes (300,000 ms) while app is open
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      fetchCockpitQuotas();
+      if (isTokenHistoryTabVisible()) {
+        refreshTokenHistoryIfStale();
+      }
+    }
+  }, 5 * 60 * 1000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (Date.now() - lastCockpitQuotaFetchedAt > 60 * 1000) {
+        fetchCockpitQuotas(false);
+      }
+      if (isTokenHistoryTabVisible()) {
+        refreshTokenHistoryIfStale();
+      }
+      if (bgTasksPendingFetch && (typeof isConversationListActive !== "function" || isConversationListActive())) {
+        bgTasksPendingFetch = false;
+        fetchGlobalBackgroundTasksBar({ force: true });
+      }
+    }
+  });
+
+  // Relaxed 60s fallback poll (primary updates are push-driven via WS /gateway/events bgTaskSig + ETag 304)
+  setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    const tasksSheetOpen = !document.getElementById("sheet-chat-tools")?.classList.contains("hidden");
+    const listActive = typeof isConversationListActive !== "function" || isConversationListActive();
+    if (!tasksSheetOpen && !listActive) return;
+    fetchGlobalBackgroundTasksBar();
+  }, 60000);
+}
+
+let cachedGlobalBackgroundTasks = [];
+let lastBgTaskSig = null;
+let lastBgTasksEtag = "";
+let bgTasksPendingFetch = false;
+let bgTasksInFlight = false;
+
+window.onGatewayBgTaskSig = function onGatewayBgTaskSig(sig) {
+  if (typeof sig !== "string") return;
+  if (lastBgTaskSig === null) {
+    lastBgTaskSig = sig;
+    return;
+  }
+  if (sig === lastBgTaskSig) return;
+  lastBgTaskSig = sig;
+  if (document.visibilityState !== "visible") {
+    bgTasksPendingFetch = true;
+    return;
+  }
+  fetchGlobalBackgroundTasksBar({ force: true });
+};
+
+async function fetchGlobalBackgroundTasksBar(opts = {}) {
+  const bar = document.getElementById("global-tasks-bar");
+  const label = document.getElementById("global-tasks-label");
+  if (!bar || !label) return;
+  if (bgTasksInFlight && !opts.force) return;
+  bgTasksInFlight = true;
+  try {
+    const headers = {};
+    if (lastBgTasksEtag) headers["If-None-Match"] = lastBgTasksEtag;
+    const res = await fetch("/gateway/tasks/background", { headers });
+    if (res.status === 304) return;
+    if (!res.ok) return;
+    const etag = res.headers.get("ETag");
+    if (etag) lastBgTasksEtag = etag;
+    const data = await res.json();
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    cachedGlobalBackgroundTasks = tasks;
+    if (tasks.length === 0) {
+      bar.style.display = "none";
+      return;
+    }
+    const daemonCount = tasks.filter(t => t.isDaemon).length;
+    label.textContent = daemonCount > 0
+      ? `${tasks.length} 个后台任务运行中（${daemonCount} 个常驻）`
+      : `${tasks.length} 个后台任务运行中`;
+    bar.style.display = "";
+    bar.onclick = () => {
+      const first = tasks[0];
+      if (first && first.conversationId && typeof navigateTo === "function") {
+        if (typeof currentTrajectories === "object" && currentTrajectories && !currentTrajectories[first.conversationId]) {
+          currentTrajectories[first.conversationId] = {
+            id: first.conversationId,
+            annotations: first.conversationTitle ? { title: first.conversationTitle } : {},
+            workspaceName: first.workspaceName || ""
+          };
+        }
+        navigateTo("#c=" + first.conversationId);
+      }
+    };
+  } catch { /* ignore */ }
+  finally {
+    bgTasksInFlight = false;
+  }
+}
+
+// ==========================================================================
+// Token History & 52-Week Heatmap Module
+// ==========================================================================
+
+const TOKEN_HISTORY_REFRESH_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+let currentTokenHistory = null;
+let lastTokenHistoryFetchAt = 0;
+let isFetchingTokenHistory = false;
+let selectedHeatCell = null;
+
+function isTokenHistoryStale() {
+  if (!currentTokenHistory) return true;
+  const elapsed = Date.now() - lastTokenHistoryFetchAt;
+  return elapsed < 0 || elapsed >= TOKEN_HISTORY_REFRESH_INTERVAL_MS;
+}
+
+function isTokenHistoryTabVisible() {
+  const sheet = document.getElementById("sheet-quota");
+  const historyContent = document.getElementById("quota-tab-history");
+  return !!(
+    sheet &&
+    !sheet.classList.contains("hidden") &&
+    historyContent &&
+    !historyContent.classList.contains("hidden")
+  );
+}
+
+function refreshTokenHistoryIfStale() {
+  if (isTokenHistoryStale()) {
+    fetchTokenHistory(false);
+  }
+}
+
+function initQuotaTabs() {
+  const bar = document.getElementById("quota-segmented-bar");
+  if (!bar) return;
+
+  const btns = bar.querySelectorAll(".sheet-segment-btn");
+  btns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetTab = btn.getAttribute("data-tab");
+      switchQuotaSheetTab(targetTab);
+    });
+  });
+}
+
+function formatTokensCompact(n) {
+  if (n == null || isNaN(n)) return "0";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+
+async function fetchTokenHistory(force = false) {
+  if (isFetchingTokenHistory) return;
+  if (!force && !isTokenHistoryStale()) {
+    renderTokenHistory(currentTokenHistory);
+    return;
+  }
+  isFetchingTokenHistory = true;
+  try {
+    const resp = await fetch("/api/v1/cockpit/tokens/history" + (force ? "?force=true" : ""));
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    currentTokenHistory = data;
+    lastTokenHistoryFetchAt = Date.now();
+    renderTokenHistory(data);
+  } catch (err) {
+    console.warn("[TokenHistory] Failed to load token history:", err);
+  } finally {
+    isFetchingTokenHistory = false;
+  }
+}
+
+// 11 档人类经典名著与知识库阶梯（与 iOS / Android 共享统一常数与阶梯，每档倍数收敛在 0.6~20×）
+const GLOBAL_BOOK_TIERS = [
+  {
+    maxTokens: 200000,
+    books: [
+      { tokens: 25000, zh: "《小王子》", zhHant: "《小王子》", en: "The Little Prince", ja: "『星の王子さま』", tr: "Küçük Prens", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "法国 · 圣埃克苏佩里", oZhHant: "法國 · 聖修伯里", oEn: "France · Antoine de Saint-Exupéry", oJa: "フランス · サン＝テグジュペリ", oTr: "Fransa · Antoine de Saint-Exupéry" },
+      { tokens: 30000, zh: "《变形记》", zhHant: "《變形記》", en: "The Metamorphosis", ja: "『変身』", tr: "Dönüşüm", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "捷克/奥地利 · 卡夫卡", oZhHant: "捷克/奧地利 · 卡夫卡", oEn: "Bohemia · Franz Kafka", oJa: "チェコ · フランツ・カフカ", oTr: "Bohemya · Franz Kafka" },
+      { tokens: 35000, zh: "《老人与海》", zhHant: "《老人與海》", en: "The Old Man and the Sea", ja: "『老人と海』", tr: "Yaşlı Adam ve Deniz", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "美国 · 海明威", oZhHant: "美國 · 海明威", oEn: "USA · Ernest Hemingway", oJa: "アメリカ · ヘミングウェイ", oTr: "ABD · Ernest Hemingway" }
+    ]
+  },
+  {
+    maxTokens: 1000000,
+    books: [
+      { tokens: 40000, zh: "《动物农场》", zhHant: "《動物農莊》", en: "Animal Farm", ja: "『動物農場』", tr: "Hayvan Çiftliği", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "英国 · 乔治·奥威尔", oZhHant: "英國 · 喬治·歐威爾", oEn: "UK · George Orwell", oJa: "イギリス · ジョージ・オーウェル", oTr: "Birleşik Krallık · George Orwell" },
+      { tokens: 55000, zh: "《牧羊少年奇幻之旅》", zhHant: "《牧羊少年奇幻之旅》", en: "The Alchemist", ja: "『アルケミスト』", tr: "Simyacı", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "巴西 · 保罗·柯艾略", oZhHant: "巴西 · 保羅·科爾賀", oEn: "Brazil · Paulo Coelho", oJa: "ブラジル · パウロ・コエーリョ", oTr: "Brezilya · Paulo Coelho" },
+      { tokens: 65000, zh: "《了不起的盖茨比》", zhHant: "《大亨小傳》", en: "The Great Gatsby", ja: "『グレート・ギャツビー』", tr: "Muhteşem Gatsby", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "美国 · 菲茨杰拉德", oZhHant: "美國 · 費茲傑羅", oEn: "USA · F. Scott Fitzgerald", oJa: "アメリカ · フィッツジェラルド", oTr: "ABD · F. Scott Fitzgerald" }
+    ]
+  },
+  {
+    maxTokens: 4000000,
+    books: [
+      { tokens: 130000, zh: "《一九八四》", zhHant: "《一九八四》", en: "1984", ja: "『1984年』", tr: "1984", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "英国 · 乔治·奥威尔", oZhHant: "英國 · 喬治·歐威爾", oEn: "UK · George Orwell", oJa: "イギリス · ジョージ・オーウェル", oTr: "Birleşik Krallık · George Orwell" },
+      { tokens: 190000, zh: "《百年孤独》", zhHant: "《百年孤寂》", en: "One Hundred Years of Solitude", ja: "『百年の孤独』", tr: "Yüzyıllık Yalnızlık", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "哥伦比亚 · 加西亚·马尔克斯", oZhHant: "哥倫比亞 · 加西亞·馬奎斯", oEn: "Colombia · Gabriel García Márquez", oJa: "コロンビア · ガルシア＝マルケス", oTr: "Kolombiya · Gabriel García Márquez" },
+      { tokens: 250000, zh: "《沙丘》", zhHant: "《沙丘》", en: "Dune", ja: "『デューン』", tr: "Dune", uZh: "本", uEn1: "copy of", uEnN: "copies of", uJa: "冊", uTr: "adet", oZh: "美国 · 弗兰克·赫伯特", oZhHant: "美國 · 法蘭克·赫伯特", oEn: "USA · Frank Herbert", oJa: "アメリカ · フランク・ハーバート", oTr: "ABD · Frank Herbert" }
+    ]
+  },
+  {
+    maxTokens: 15000000,
+    books: [
+      { tokens: 520000, zh: "《堂吉诃德》", zhHant: "《唐吉訶德》", en: "Don Quixote", ja: "『ドン・キホーテ』", tr: "Don Kişot", uZh: "部", uEn1: "copy of", uEnN: "copies of", uJa: "部", uTr: "adet", oZh: "西班牙 · 塞万提斯", oZhHant: "西班牙 · 塞萬提斯", oEn: "Spain · Miguel de Cervantes", oJa: "スペイン · セルバンテス", oTr: "İspanya · Miguel de Cervantes" },
+      { tokens: 620000, zh: "《指环王》全套", zhHant: "《魔戒》全套", en: "The Lord of the Rings", ja: "『指輪物語』全巻", tr: "Yüzüklerin Efendisi", uZh: "套", uEn1: "set of", uEnN: "sets of", uJa: "セット", uTr: "set", oZh: "英国 · 托尔金", oZhHant: "英國 · 托爾金", oEn: "UK · J.R.R. Tolkien", oJa: "イギリス · トールキン", oTr: "Birleşik Krallık · J.R.R. Tolkien" },
+      { tokens: 730000, zh: "《悲惨世界》", zhHant: "《悲慘世界》", en: "Les Misérables", ja: "『レ・ミゼラブル』", tr: "Sefiller", uZh: "部", uEn1: "copy of", uEnN: "copies of", uJa: "部", uTr: "adet", oZh: "法国 · 维克多·雨果", oZhHant: "法國 · 維克多·雨果", oEn: "France · Victor Hugo", oJa: "フランス · ヴィクトル・ユーゴー", oTr: "Fransa · Victor Hugo" },
+      { tokens: 780000, zh: "《战争与和平》", zhHant: "《戰爭與和平》", en: "War and Peace", ja: "『戦争と平和』", tr: "Savaş ve Barış", uZh: "部", uEn1: "copy of", uEnN: "copies of", uJa: "部", uTr: "adet", oZh: "俄国 · 列夫·托尔斯泰", oZhHant: "俄國 · 列夫·托爾斯泰", oEn: "Russia · Leo Tolstoy", oJa: "ロシア · レフ・トルストイ", oTr: "Rusya · Lev Tolstoy" },
+      { tokens: 850000, zh: "《三体》全套", zhHant: "《三體》全套", en: "The Three-Body Trilogy", ja: "『三体』三部作", tr: "Üç Cisim Problemi Üçlemesi", uZh: "套", uEn1: "set of", uEnN: "sets of", uJa: "セット", uTr: "set", oZh: "中国 · 刘慈欣", oZhHant: "中國 · 劉慈欣", oEn: "China · Liu Cixin", oJa: "中国 · 劉慈欣", oTr: "Çin · Liu Cixin" }
+    ]
+  },
+  {
+    maxTokens: 45000000,
+    books: [
+      { tokens: 1700000, zh: "《追忆似水年华》全套", zhHant: "《追憶似水年華》全套", en: "In Search of Lost Time", ja: "『失われた時を求めて』全巻", tr: "Kayıp Zamanın İzinde", uZh: "套", uEn1: "set of", uEnN: "sets of", uJa: "セット", uTr: "set", oZh: "法国 · 马塞尔·普鲁斯特", oZhHant: "法國 · 馬塞爾·普魯斯特", oEn: "France · Marcel Proust", oJa: "フランス · マルセル・プルースト", oTr: "Fransa · Marcel Proust" },
+      { tokens: 2300000, zh: "《冰与火之歌》全套", zhHant: "《冰與火之歌》全套", en: "A Song of Ice and Fire", ja: "『氷と炎の歌』全巻", tr: "Buz ve Ateşin Şarkısı", uZh: "套", uEn1: "set of", uEnN: "sets of", uJa: "セット", uTr: "set", oZh: "美国 · 乔治·R·R·马丁", oZhHant: "美國 · 喬治·R·R·馬丁", oEn: "USA · George R.R. Martin", oJa: "アメリカ · ジョージ・R・R・マーティン", oTr: "ABD · George R.R. Martin" }
+    ]
+  },
+  {
+    maxTokens: 350000000,
+    books: [
+      { tokens: 55000000, zh: "《大英百科全书》", zhHant: "《大英百科全書》", en: "Encyclopædia Britannica", ja: "『ブリタニカ百科事典』", tr: "Encyclopædia Britannica", uZh: "套", uEn1: "set of", uEnN: "sets of", uJa: "セット", uTr: "set", oZh: "全球经典参考全书 · 32 卷", oZhHant: "全球經典參考全書 · 32 卷", oEn: "Global Reference Classic · 32 Vols", oJa: "世界定番の百科事典 · 全32巻", oTr: "Küresel Başvuru Klasiği · 32 Cilt" }
+    ]
+  },
+  {
+    maxTokens: 1200000000,
+    books: [
+      { tokens: 400000000, zh: "《永乐大典》", zhHant: "《永樂大典》", en: "Yongle Encyclopedia", ja: "『永楽大典』", tr: "Yongle Ansiklopedisi", uZh: "部", uEn1: "edition of", uEnN: "editions of", uJa: "部", uTr: "baskı", oZh: "中国明代 · 22,877 卷巨型类书", oZhHant: "中國明代 · 22,877 卷巨型類書", oEn: "Ming Dynasty · 22,877-Volume Encyclopedia", oJa: "明代中国 · 全22,877巻の類書", oTr: "Ming Hanedanı · 22.877 Ciltlik Ansiklopedi" }
+    ]
+  },
+  {
+    maxTokens: 4000000000,
+    books: [
+      { tokens: 1000000000, zh: "《四库全书》", zhHant: "《四庫全書》", en: "Siku Quanshu", ja: "『四庫全書』", tr: "Siku Quanshu", uZh: "套", uEn1: "set of", uEnN: "sets of", uJa: "セット", uTr: "set", oZh: "中国清代 · 79,338 卷官修丛书", oZhHant: "中國清代 · 79,338 卷官修叢書", oEn: "Qing Dynasty · 79,338-Volume Imperial Library", oJa: "清代中国 · 全79,338巻の叢書", oTr: "Qing Hanedanı · 79.338 Ciltlik İmparatorluk Külliyatı" }
+    ]
+  },
+  {
+    maxTokens: 20000000000,
+    books: [
+      { tokens: 4500000000, zh: "《古登堡计划》全库", zhHant: "《古騰堡計畫》全庫", en: "Project Gutenberg Archive", ja: "『プロジェクト・グーテンベルク』全書庫", tr: "Project Gutenberg Arşivi", uZh: "座", uEn1: "archive of", uEnN: "archives of", uJa: "個", uTr: "arşiv", oZh: "7 万+部人类公版名著全集", oZhHant: "7 萬+部人類公版名著全集", oEn: "70,000+ Public-Domain Classics", oJa: "7万冊超のパブリックドメイン書庫", oTr: "70.000+ Kamu Malı Klasik Eser" },
+      { tokens: 7000000000, zh: "《英文维基百科》全站", zhHant: "《英文維基百科》全站", en: "English Wikipedia", ja: "英語版ウィキペディア", tr: "İngilizce Vikipedi", uZh: "部", uEn1: "edition of", uEnN: "editions of", uJa: "版", uTr: "baskı", oZh: "全球开源百科 · 720 万+条目", oZhHant: "全球開源百科 · 720 萬+條目", oEn: "Global Open Encyclopedia · 7.2M+ Articles", oJa: "世界最大の百科事典 · 720万記事超", oTr: "Küresel Açık Ansiklopedi · 7,2M+ Madde" }
+    ]
+  },
+  {
+    maxTokens: 120000000000,
+    books: [
+      { tokens: 24000000000, zh: "《全语种维基百科》", zhHant: "《全語種維基百科》", en: "All-Language Wikipedia", ja: "全言語版ウィキペディア", tr: "Tüm Dillerde Vikipedi", uZh: "部", uEn1: "edition of", uEnN: "editions of", uJa: "版", uTr: "baskı", oZh: "300+ 语言 · 6,600 万+条目知识库", oZhHant: "300+ 語言 · 6,600 萬+條目知識庫", oEn: "300+ Languages · 66M+ Articles", oJa: "300言語超 · 6,600万記事超の知識庫", oTr: "300+ Dil · 66M+ Madde" },
+      { tokens: 28000000000, zh: "《arXiv 学术论文全库》", zhHant: "《arXiv 學術論文全庫》", en: "arXiv Scientific Archive", ja: "arXiv 学術論文全アーカイブ", tr: "arXiv Bilimsel Arşivi", uZh: "座", uEn1: "archive of", uEnN: "archives of", uJa: "基", uTr: "arşiv", oZh: "全球前沿科研预印本全库", oZhHant: "全球前沿科研預印本全庫", oEn: "Global Open Scientific Preprint Archive", oJa: "世界の最先端科学論文アーカイブ", oTr: "Küresel Açık Bilimsel Ön Baskı Arşivi" }
+    ]
+  },
+  {
+    maxTokens: Infinity,
+    books: [
+      { tokens: 70000000000, zh: "《Semantic Scholar 论文库》", zhHant: "《Semantic Scholar 論文庫》", en: "Semantic Scholar Corpus", ja: "Semantic Scholar 論文コーパス", tr: "Semantic Scholar Külliyatı", uZh: "座", uEn1: "archive of", uEnN: "archives of", uJa: "基", uTr: "arşiv", oZh: "3,880 万篇全球科研文献全集", oZhHant: "3,880 萬篇全球科研文獻全集", oEn: "38.8M Global Research Papers", oJa: "世界3,880万報の研究論文コーパス", oTr: "38,8M Küresel Araştırma Makalesi" }
+    ]
+  }
+];
+
+function resolveTokenBookEquivalent(history) {
+  if (!history || !history.summary) return null;
+  const s = history.summary;
+  const useLast7d = (Number(s.last_7d_tokens) || 0) >= 3000;
+  const tokens = useLast7d ? Number(s.last_7d_tokens) : (Number(s.total_tokens) || 0);
+  if (tokens < 3000) return null;
+
+  const matched = GLOBAL_BOOK_TIERS.find((tier) => tokens < tier.maxTokens) || GLOBAL_BOOK_TIERS[GLOBAL_BOOK_TIERS.length - 1];
+  const books = matched.books;
+  const daySeed = Math.max(0, Math.floor(Date.now() / 86400000));
+  const book = books[daySeed % books.length];
+
+  const rawCount = tokens / book.tokens;
+  let formattedCount;
+  if (rawCount < 10) {
+    const rounded = Math.round(rawCount * 10) / 10;
+    formattedCount = Math.abs(rounded - Math.round(rounded)) < 0.05
+      ? String(Math.max(1, Math.round(rounded)))
+      : Math.max(0.1, rounded).toFixed(1);
+  } else {
+    formattedCount = String(Math.round(rawCount));
+  }
+
+  const isSingle = rawCount < 1.05;
+  if (typeof isEn === "function" && isEn()) {
+    const period = useLast7d ? "Last 7d" : "Total";
+    const unit = isSingle ? book.uEn1 : book.uEnN;
+    return {
+      sentence: `${period} tokens ≈ ${formattedCount} ${unit} ${book.en}`,
+      authorOrigin: book.oEn
+    };
+  }
+  if (typeof isJa === "function" && isJa()) {
+    const period = useLast7d ? "直近7日間の" : "累計";
+    return {
+      sentence: `${period}トークン消費は${book.ja} ${formattedCount} ${book.uJa}分に相当`,
+      authorOrigin: book.oJa
+    };
+  }
+  if (window.I18n?.isTr?.()) {
+    const period = useLast7d ? "Son 7 gün" : "Toplam";
+    return {
+      sentence: `${period} token ≈ ${formattedCount} ${book.uTr} ${book.tr}`,
+      authorOrigin: book.oTr
+    };
+  }
+  if (window.I18n?.isZhHant?.()) {
+    const period = useLast7d ? "近 7 日" : "累計";
+    return {
+      sentence: `${period}用量相當於 ${formattedCount} ${book.uZh}${book.zhHant}`,
+      authorOrigin: book.oZhHant
+    };
+  }
+  const period = useLast7d ? "近 7 日" : "累计";
+  return {
+    sentence: `${period}用量相当于 ${formattedCount} ${book.uZh}${book.zh}`,
+    authorOrigin: book.oZh
+  };
+}
+
+function computeTokenCacheHitRate(history) {
+  if (!history || !Array.isArray(history.daily_matrix) || history.daily_matrix.length === 0) return null;
+  const matrix = history.daily_matrix;
+  const now = new Date();
+  const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+
+  for (let i = matrix.length - 1; i >= 0; i--) {
+    if (matrix[i].date === todayKey) {
+      const inp = Number(matrix[i].input) || 0;
+      const cache = Number(matrix[i].cache_read) || 0;
+      if (inp + cache > 0) return Math.round((cache / (inp + cache)) * 100);
+      break;
+    }
+  }
+  const recent = matrix.slice(-7);
+  let rInp = 0, rCache = 0;
+  recent.forEach((r) => { rInp += Number(r.input) || 0; rCache += Number(r.cache_read) || 0; });
+  if (rInp + rCache > 0) return Math.round((rCache / (rInp + rCache)) * 100);
+
+  let aInp = 0, aCache = 0;
+  matrix.forEach((r) => { aInp += Number(r.input) || 0; aCache += Number(r.cache_read) || 0; });
+  if (aInp + aCache > 0) return Math.round((aCache / (aInp + aCache)) * 100);
+  return null;
+}
+
+function renderTokenHistory(data) {
+  if (!data || !data.summary) return;
+  const s = data.summary;
+
+  const todayEl = document.getElementById("kpi-today-tokens");
+  const last7dEl = document.getElementById("kpi-7d-tokens");
+  const totalEl = document.getElementById("kpi-total-tokens");
+  const costUsdEl = document.getElementById("kpi-cost-usd");
+  const costCnyEl = document.getElementById("kpi-cost-cny");
+  const desktopEl = document.getElementById("kpi-desktop-split");
+  const cliEl = document.getElementById("kpi-cli-split");
+
+  if (todayEl) todayEl.textContent = formatTokensCompact(s.today_tokens);
+  if (last7dEl) last7dEl.textContent = formatTokensCompact(s.last_7d_tokens);
+  if (totalEl) totalEl.textContent = formatTokensCompact(s.total_tokens);
+  if (costUsdEl) costUsdEl.textContent = "$" + (s.estimated_cost_usd || 0).toFixed(2);
+  if (costCnyEl) {
+    const showCny = Boolean(window.I18n && typeof window.I18n.isZhHans === "function" && window.I18n.isZhHans());
+    const roiText = (s.monthly_roi_multiple > 0 && s.plan_tier)
+      ? `${s.plan_tier} ${Number(s.monthly_roi_multiple).toFixed(1)}x`
+      : "";
+    if (showCny) {
+      costCnyEl.textContent = "≈ ¥" + (s.estimated_cost_cny || 0).toFixed(2) + (roiText ? ` · ${roiText}` : "");
+    } else {
+      costCnyEl.textContent = roiText;
+    }
+  }
+
+  const bookEl = document.getElementById("token-book-easter-egg");
+  if (bookEl) {
+    const eq = resolveTokenBookEquivalent(data);
+    if (eq) {
+      bookEl.innerHTML = `
+        <div class="token-book-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+          </svg>
+        </div>
+        <div class="token-book-body">
+          <div class="token-book-sentence">${escapeHtml(eq.sentence)}</div>
+          <div class="token-book-origin">${escapeHtml(eq.authorOrigin)}</div>
+        </div>
+      `;
+      bookEl.classList.remove("hidden");
+    } else {
+      bookEl.classList.add("hidden");
+      bookEl.innerHTML = "";
+    }
+  }
+
+  const deskPct = s.total_tokens > 0 ? Math.round((s.desktop_tokens / s.total_tokens) * 100) : 0;
+  const cliPct = s.total_tokens > 0 ? Math.round((s.cli_tokens / s.total_tokens) * 100) : 0;
+  if (desktopEl) desktopEl.textContent = `桌面端: ${formatTokensCompact(s.desktop_tokens)} (${deskPct}%)`;
+  if (cliEl) cliEl.textContent = `CLI 端: ${formatTokensCompact(s.cli_tokens)} (${cliPct}%)`;
+
+  const shareBtn = document.getElementById("btn-share-token-report");
+  if (shareBtn) {
+    shareBtn.onclick = () => {
+      const eq = resolveTokenBookEquivalent(data);
+      window.MgyShareCard?.openTokenHistoryShareCard?.(data, eq);
+    };
+  }
+
+  renderToken14dBarChart(data);
+  renderTokenTopModels(data);
+
+  renderHeatmap(data.daily_matrix || []);
+  maybeRefreshNewChatLaunchpadFromQuota();
+}
+
+function renderToken14dBarChart(data) {
+  const sec = document.getElementById("token-14d-section");
+  const container = document.getElementById("token-14d-bars");
+  const cacheEl = document.getElementById("token-14d-cache-rate");
+  if (!sec || !container) return;
+  const matrix = Array.isArray(data?.daily_matrix) ? data.daily_matrix : [];
+  if (!matrix.length) {
+    sec.classList.add("hidden");
+    return;
+  }
+  const last14 = matrix.slice(-14);
+  const maxVal = Math.max(1, ...last14.map((d) => Number(d.total) || 0));
+  const hitRate = computeTokenCacheHitRate(data);
+  if (cacheEl) {
+    cacheEl.textContent = hitRate !== null ? `缓存命中率 ${hitRate}%` : "";
+  }
+  container.innerHTML = last14
+    .map((d, idx) => {
+      const total = Number(d.total) || 0;
+      const pct = Math.max(4, Math.round((total / maxVal) * 100));
+      const shortDate = String(d.date || "").slice(5);
+      const isToday = idx === last14.length - 1;
+      return `<button type="button" class="token-14d-col${isToday ? " is-today" : ""}" data-date="${escapeHtml(d.date || "")}" title="${escapeHtml(d.date || "")}: ${total.toLocaleString()} tokens">
+        <div class="token-14d-bar-track"><div class="token-14d-bar-fill" style="height:${pct}%"></div></div>
+        <span class="token-14d-date">${idx === 0 || idx === last14.length - 1 || idx % 4 === 0 ? escapeHtml(shortDate) : ""}</span>
+      </button>`;
+    })
+    .join("");
+  container.onclick = (e) => {
+    const col = e.target.closest(".token-14d-col[data-date]");
+    if (!col) return;
+    const dateStr = col.getAttribute("data-date");
+    const rec = last14.find((r) => r.date === dateStr);
+    if (rec) renderInspector(rec);
+  };
+  sec.classList.remove("hidden");
+}
+
+function renderTokenTopModels(data) {
+  const sec = document.getElementById("token-top-models-section");
+  const listEl = document.getElementById("token-top-models-list");
+  if (!sec || !listEl) return;
+  const models = Array.isArray(data?.model_summary) ? data.model_summary : [];
+  const sorted = [...models]
+    .filter((m) => m && (Number(m.total_tokens || m.tokens) || 0) > 0)
+    .sort((a, b) => (Number(b.total_tokens || b.tokens) || 0) - (Number(a.total_tokens || a.tokens) || 0))
+    .slice(0, 6);
+  if (!sorted.length) {
+    sec.classList.add("hidden");
+    return;
+  }
+  const maxTok = Math.max(1, Number(sorted[0].total_tokens || sorted[0].tokens) || 1);
+  listEl.innerHTML = sorted
+    .map((m) => {
+      const tok = Number(m.total_tokens || m.tokens) || 0;
+      const pct = Math.max(4, Math.round((tok / maxTok) * 100));
+      const speedBadge = m.median_tps > 0.1 ? `<span class="token-model-speed">${Math.round(m.median_tps)} t/s</span>` : "";
+      return `<div class="token-top-model-row">
+        <div class="token-top-model-head">
+          <span class="token-top-model-name">${escapeHtml(m.model || "Unknown")}</span>
+          <span class="token-top-model-meta">${formatTokensCompact(tok)}${speedBadge}</span>
+        </div>
+        <div class="token-top-model-track"><div class="token-top-model-fill" style="width:${pct}%"></div></div>
+      </div>`;
+    })
+    .join("");
+  sec.classList.remove("hidden");
+}
+
+function renderHeatmap(matrix) {
+  const container = document.getElementById("token-heatmap-grid");
+  const scrollWrap = document.getElementById("heatmap-scroll-wrap");
+  if (!container) return;
+
+  container.innerHTML = "";
+
+  const recordMap = {};
+  let maxDayTokens = 1;
+  matrix.forEach((rec) => {
+    recordMap[rec.date] = rec;
+    if (rec.total > maxDayTokens) {
+      maxDayTokens = rec.total;
+    }
+  });
+  container._heatmapRecords = recordMap;
+  if (!container._hasHeatmapDelegation) {
+    container._hasHeatmapDelegation = true;
+    container.addEventListener("click", (e) => {
+      const cell = e.target.closest(".heat-cell[data-date]");
+      if (!cell || !container.contains(cell)) return;
+      const dateStr = cell.getAttribute("data-date");
+      const map = container._heatmapRecords || {};
+      const rec = map[dateStr] || {
+        date: dateStr,
+        total: 0,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        steps: 0,
+        cost_usd: 0,
+      };
+      if (selectedHeatCell) selectedHeatCell.classList.remove("active");
+      cell.classList.add("active");
+      selectedHeatCell = cell;
+      renderInspector(rec);
+    });
+  }
+
+  // Calculate 52 weeks (364 days ending today)
+  const today = new Date();
+  const dayOfWeek = today.getDay(); // 0 is Sunday, 6 is Saturday
+  const totalDays = 52 * 7 + (dayOfWeek + 1);
+  const startDate = new Date(today);
+  startDate.setDate(today.getDate() - totalDays + 1);
+
+  const cells = [];
+  const cur = new Date(startDate);
+  const frag = document.createDocumentFragment();
+
+  while (cur <= today) {
+    const y = cur.getFullYear();
+    const m = String(cur.getMonth() + 1).padStart(2, "0");
+    const d = String(cur.getDate()).padStart(2, "0");
+    const dateStr = `${y}-${m}-${d}`;
+
+    const rec = recordMap[dateStr] || {
+      date: dateStr,
+      total: 0,
+      input: 0,
+      output: 0,
+      cache_read: 0,
+      steps: 0,
+      cost_usd: 0,
+    };
+
+    let level = 0;
+    if (rec.total > 0) {
+      const ratio = rec.total / maxDayTokens;
+      if (ratio > 0.7) level = 4;
+      else if (ratio > 0.4) level = 3;
+      else if (ratio > 0.15) level = 2;
+      else level = 1;
+    }
+
+    const cell = document.createElement("div");
+    cell.className = `heat-cell level-${level}`;
+    cell.setAttribute("data-date", dateStr);
+    cell.title = `${dateStr}: ${rec.total ? rec.total.toLocaleString() : "0"} tokens`;
+
+    frag.appendChild(cell);
+    cells.push({ dateStr, cell, rec });
+    cur.setDate(cur.getDate() + 1);
+  }
+  container.appendChild(frag);
+
+  // Auto-scroll to the rightmost (most recent)
+  if (scrollWrap) {
+    requestAnimationFrame(() => {
+      scrollWrap.scrollLeft = scrollWrap.scrollWidth;
+    });
+  }
+
+  // Pre-select today
+  const last = cells[cells.length - 1];
+  if (last) {
+    last.cell.classList.add("active");
+    selectedHeatCell = last.cell;
+    renderInspector(last.rec);
+  }
+}
+
+function renderInspector(rec) {
+  const card = document.getElementById("token-inspector-card");
+  if (!card || !rec) return;
+
+  const dateEl = document.getElementById("inspector-date");
+  const costEl = document.getElementById("inspector-cost");
+  const totalEl = document.getElementById("inspector-total");
+  const breakdownEl = document.getElementById("inspector-breakdown");
+  const stepsEl = document.getElementById("inspector-steps");
+  const modelsContainer = document.getElementById("inspector-models");
+
+  const tr = typeof t === "function" ? t : (s) => s;
+  if (dateEl) dateEl.textContent = rec.date || tr("当日明细");
+  if (costEl) costEl.textContent = rec.cost_usd ? `${tr("参考 API:")} $${rec.cost_usd.toFixed(4)}` : "$0.00";
+  if (totalEl) totalEl.textContent = (rec.total || 0).toLocaleString() + " Tokens";
+  if (breakdownEl) {
+    breakdownEl.textContent = `${tr("输入")} ${(rec.input || 0).toLocaleString()} · ${tr("缓存")} ${(rec.cache_read || 0).toLocaleString()} · ${tr("输出")} ${(rec.output || 0).toLocaleString()}`;
+  }
+  if (stepsEl) stepsEl.textContent = tr(`${rec.steps || 0} 轮交互`);
+
+  if (modelsContainer) {
+    modelsContainer.innerHTML = "";
+    if (rec.models && Object.keys(rec.models).length > 0) {
+      const sortedModels = Object.entries(rec.models)
+        .filter(([, tokens]) => tokens > 0)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      const detailsMap = rec.model_details || {};
+      const speedMap = {};
+      if (currentTokenHistory && Array.isArray(currentTokenHistory.model_summary)) {
+        currentTokenHistory.model_summary.forEach((m) => {
+          if (m && m.model && m.median_tps > 0.1) speedMap[m.model] = m;
+        });
+      }
+      sortedModels.forEach(([modelName, tokens]) => {
+        const tag = document.createElement("div");
+        tag.className = "inspector-model-tag";
+        const detail = detailsMap[modelName];
+        const sp = speedMap[modelName];
+        const speedStr = sp ? ` · ${Math.round(sp.median_tps)}t/s` : "";
+        if (detail && (detail.input > 0 || detail.output > 0 || detail.cache_read > 0)) {
+          const thinkPart = detail.thinking > 0 ? ` · Think ${formatTokensCompact(detail.thinking)}` : "";
+          tag.title = `${modelName}: In ${formatTokensCompact(detail.input)} · Cache ${formatTokensCompact(detail.cache_read)} · Out ${formatTokensCompact(detail.output)}${thinkPart}${speedStr}`;
+          tag.innerHTML = `<span>${escapeHtml(modelName)}</span><strong>${tokens.toLocaleString()}</strong><small style="opacity:0.7;margin-left:6px;font-family:monospace;">In ${formatTokensCompact(detail.input)} / Out ${formatTokensCompact(detail.output)}${escapeHtml(speedStr)}</small>`;
+        } else {
+          tag.innerHTML = `<span>${escapeHtml(modelName)}</span><strong>${tokens.toLocaleString()}</strong>${speedStr ? `<small style="opacity:0.7;margin-left:6px;font-family:monospace;">${escapeHtml(speedStr.slice(3))}</small>` : ""}`;
+        }
+        modelsContainer.appendChild(tag);
+      });
+    }
+  }
+}

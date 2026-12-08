@@ -1,0 +1,1355 @@
+import SwiftUI
+import UIKit
+
+struct AIAssistSettingsView: View {
+    @State private var manager = AIAssistManager.shared
+    @State private var settings = AppSettings.shared
+    @State private var showTranslationLogsSheet: Bool = false
+
+    private var devLang: DeviceTitleTargetLanguage { manager.deviceLanguage }
+
+    private var translationSectionHeader: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "智能翻译"
+        case .traditionalChinese:
+            return "智慧翻譯"
+        case .japanese:
+            return "スマート翻訳"
+        case .turkish:
+            return "Akıllı Çeviri"
+        default:
+            return "Smart Translation"
+        }
+    }
+
+    private var titleToggleLabel: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "会话标题翻译"
+        case .traditionalChinese:
+            return "對話標題翻譯"
+        case .japanese:
+            return "会話タイトルの翻訳"
+        case .turkish:
+            return "Sohbet Başlığı Çevirisi"
+        default:
+            return "Conversation Title Translation"
+        }
+    }
+
+    private var titleToggleSubtitle: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "新会话生成英文标题后自动翻译为简体中文并覆盖"
+        case .traditionalChinese:
+            return "新對話產生英文標題後自動翻譯為繁體中文並覆寫"
+        case .japanese:
+            return "新しい会話の英語タイトルを日本語に自動翻訳して上書き"
+        case .turkish:
+            return "Yeni sohbetlerin İngilizce başlıklarını otomatik olarak Türkçeye çevirip günceller"
+        default:
+            return "Auto-translate new English titles into \(devLang.englishDisplayName)"
+        }
+    }
+
+    private var chapterToggleLabel: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "导轨标题翻译"
+        case .traditionalChinese:
+            return "大綱標題翻譯"
+        case .japanese:
+            return "アウトライン見出しの翻訳"
+        case .turkish:
+            return "Anahat Başlık Çevirisi"
+        default:
+            return "Outline Chapter Translation"
+        }
+    }
+
+    private var chapterToggleSubtitle: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "打开对话大纲时将英文章节标题翻译为简体中文"
+        case .traditionalChinese:
+            return "開啟對話大綱時將英文章節標題翻譯為繁體中文"
+        case .japanese:
+            return "会話アウトラインを開いた時に英語の見出しを日本語に翻訳"
+        case .turkish:
+            return "Sohbet anahattı açıldığında İngilizce bölüm başlıklarını Türkçeye çevirir"
+        default:
+            return "Translate English chapter titles into \(devLang.englishDisplayName) when opening the outline"
+        }
+    }
+
+    private var liveStatusToggleLabel: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "实时状态翻译"
+        case .traditionalChinese:
+            return "即時狀態翻譯"
+        case .japanese:
+            return "リアルタイム状況の翻訳"
+        case .turkish:
+            return "Canlı Durum Çevirisi"
+        default:
+            return "Live Status Translation"
+        }
+    }
+
+    private var liveStatusToggleSubtitle: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "将执行中的英文状态摘要与步骤清单翻译为简体中文（含灵动岛）"
+        case .traditionalChinese:
+            return "將執行中的英文狀態摘要與步驟清單翻譯為繁體中文（含動態島）"
+        case .japanese:
+            return "実行中の英語ステータスとステップ一覧を日本語に翻訳（Dynamic Island 含む）"
+        case .turkish:
+            return "Çalışan durum özetini ve adım listesini Türkçeye çevirir (Dynamic Island dahil)"
+        default:
+            return "Translate live working status and step checklists into \(devLang.englishDisplayName) (incl. Live Activity)"
+        }
+    }
+
+    private var stepDetailToggleLabel: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "执行步骤翻译"
+        case .traditionalChinese:
+            return "執行步驟翻譯"
+        case .japanese:
+            return "実行ステップの翻訳"
+        case .turkish:
+            return "Çalışma Adımı Çevirisi"
+        default:
+            return "Execution Step Translation"
+        }
+    }
+
+    private var stepDetailToggleSubtitle: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "展开执行步骤与思考过程时将英文内容翻译为简体中文"
+        case .traditionalChinese:
+            return "展開執行步驟與思考過程時將英文內容翻譯為繁體中文"
+        case .japanese:
+            return "実行ステップや思考プロセスを展開した時に英語内容を日本語に翻訳"
+        case .turkish:
+            return "Adımları ve düşünme sürecini genişletirken İngilizce detayları Türkçeye çevirir"
+        default:
+            return "Translate English details into \(devLang.englishDisplayName) when expanding steps and thoughts"
+        }
+    }
+
+    private var swarmToggleLabel: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "蜂群界面翻译"
+        case .traditionalChinese:
+            return "蜂群介面翻譯"
+        case .japanese:
+            return "スウォーム画面の翻訳"
+        case .turkish:
+            return "Swarm Arayüzü Çevirisi"
+        default:
+            return "Swarm Board Translation"
+        }
+    }
+
+    private var swarmToggleSubtitle: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "打开蜂群看板时将英文标题、目标、工作流主题、状态与协作板消息翻译为简体中文"
+        case .traditionalChinese:
+            return "開啟蜂群看板時將英文標題、目標、工作流主題、狀態與協作板訊息翻譯為繁體中文"
+        case .japanese:
+            return "スウォームボードの英語タイトル・目標・スレッド・状況・ボード投稿を日本語に翻訳"
+        case .turkish:
+            return "Swarm panosundaki İngilizce başlıkları, hedefleri, akışları, durumları ve pano mesajlarını Türkçeye çevirir"
+        default:
+            return "Translate English swarm titles, goals, threads, statuses, and board posts into \(devLang.englishDisplayName)"
+        }
+    }
+
+    private var translationSectionFooter: String {
+        switch devLang.kind {
+        case .simplifiedChinese:
+            return "会话标题翻译仅覆盖开启后的新会话，不改动已有会话；其余翻译仅在客户端与灵动岛展示译文，不修改桌面端原始记录。"
+        case .traditionalChinese:
+            return "對話標題翻譯僅覆寫開啟後的新對話，不改動既有對話；其餘翻譯僅在用戶端與動態島顯示譯文，不修改電腦端原始記錄。"
+        case .japanese:
+            return "会話タイトル翻訳はオン後の新しい会話のみ上書き同期されます（既存会話は変更しません）。その他の翻訳は表示のみで、元の記録は保持されます。"
+        case .turkish:
+            return "Başlık çevirisi yalnızca açıldıktan sonraki yeni sohbetleri günceller, mevcut sohbetlere dokunmaz. Diğer çeviriler yalnızca bu cihazda ve Dynamic Island'da gösterilir, masaüstü kayıtlarını değiştirmez."
+        default:
+            return "Title translation overwrites new conversations going forward without modifying existing ones. Other translations are display-only."
+        }
+    }
+
+    var body: some View {
+        Form {
+            // MARK: - 1. 智能翻译 (仅非英文用户可见，统一收拢四个翻译开关)
+            if manager.shouldShowSmartTranslation {
+                Section(
+                    header: Text(translationSectionHeader),
+                    footer: Text(translationSectionFooter)
+                ) {
+                    Toggle(isOn: Binding(
+                        get: { manager.prefs.titleTranslateEnabled },
+                        set: { newVal in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task { await manager.setTitleTranslateEnabled(newVal) }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(titleToggleLabel)
+                            Text(titleToggleSubtitle)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .disabled(settings.isDemoMode || !manager.isAvailable)
+
+                    Toggle(isOn: Binding(
+                        get: { manager.prefs.chapterTitleTranslateEnabled },
+                        set: { newVal in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task { await manager.setChapterTitleTranslateEnabled(newVal) }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(chapterToggleLabel)
+                            Text(chapterToggleSubtitle)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .disabled(settings.isDemoMode || !manager.isAvailable)
+
+                    Toggle(isOn: Binding(
+                        get: { manager.prefs.liveStatusTranslateEnabled },
+                        set: { newVal in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task { await manager.setLiveStatusTranslateEnabled(newVal) }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(liveStatusToggleLabel)
+                            Text(liveStatusToggleSubtitle)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .disabled(settings.isDemoMode || !manager.isAvailable)
+
+                    Toggle(isOn: Binding(
+                        get: { manager.prefs.stepDetailTranslateEnabled },
+                        set: { newVal in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task { await manager.setStepDetailTranslateEnabled(newVal) }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(stepDetailToggleLabel)
+                            Text(stepDetailToggleSubtitle)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .disabled(settings.isDemoMode || !manager.isAvailable)
+
+                    Toggle(isOn: Binding(
+                        get: { manager.prefs.swarmTranslateEnabled },
+                        set: { newVal in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task { await manager.setSwarmTranslateEnabled(newVal) }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(swarmToggleLabel)
+                            Text(swarmToggleSubtitle)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .disabled(settings.isDemoMode || !manager.isAvailable)
+                }
+            }
+
+            // MARK: - 2. 下一步提示词建议 (全语种可见)
+            Section(
+                header: Text("提示词建议"),
+                footer: Text("存在审批卡片、Proceed/Continue 按钮或输入框已有草稿时自动隐藏，避免打扰。")
+            ) {
+                Toggle(isOn: Binding(
+                    get: { manager.prefs.nextPromptEnabled },
+                    set: { newVal in
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task { await manager.setNextPromptEnabled(newVal) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("下一步提示词建议")
+                        Text("每轮回复完成后轻量预测 1 条建议胶囊")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .disabled(settings.isDemoMode || !manager.isNextPromptAvailable)
+            }
+
+            // MARK: - 3. 压缩后上下文回灌 (Post-Compact Rehydration)
+            Section(
+                header: Text("长会话防失忆"),
+                footer: Text(
+                    manager.rehydrateHookInstalled
+                        ? String(localized: "已通过本机 PreInvocation Hook 注册。对话发生压缩后，自动回灌用户目标、近期摘要与活跃工作区文件，并自动脱敏凭据。")
+                        : String(localized: "开启后由网关向本机 ~/.gemini/config/hooks.json 注册轻量级 PreInvocation Hook，零额外依赖、仅在压缩后触发。")
+                )
+            ) {
+                Toggle(isOn: Binding(
+                    get: { manager.prefs.postCompactRehydrateEnabled },
+                    set: { newVal in
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task { await manager.setPostCompactRehydrateEnabled(newVal) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("压缩后自动回灌上下文")
+                        Text("长对话触发 /compact 后自动恢复工作脉络与关键文件")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .disabled(settings.isDemoMode)
+            }
+
+            // MARK: - 4. 推理通道（翻译与提示词建议可独立选型）
+            Section(
+                header: Text(String(localized: "推理通道")),
+                footer: Text(mainEngineFooterText)
+            ) {
+                NavigationLink {
+                    AIAssistEngineSettingsView(target: .translation)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(String(localized: "翻译推理通道"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
+                            .layoutPriority(1)
+                        Spacer(minLength: 8)
+                        Text(manager.engineSummaryLabel)
+                            .font(.subheadline)
+                            .foregroundColor(manager.usingCustomEngine ? .indigo : .secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
+                    }
+                }
+
+                NavigationLink {
+                    AIAssistEngineSettingsView(target: .nextPrompt)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(String(localized: "提示词建议通道"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
+                            .layoutPriority(1)
+                        Spacer(minLength: 8)
+                        Text(manager.nextPromptEngineSummaryLabel)
+                            .font(.subheadline)
+                            .foregroundColor((!manager.prefs.nextPromptFollowsTranslation && manager.nextPromptUsingCustomEngine) ? .indigo : .secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
+                    }
+                }
+            }
+
+            // MARK: - 5. 翻译日志与触发模块诊断
+            Section {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showTranslationLogsSheet = true
+                } label: {
+                    HStack {
+                        Label(String(localized: "翻译日志与触发模块诊断"), systemImage: "doc.text.magnifyingglass")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        if manager.translationLogsTotal > 0 {
+                            Text("\(manager.translationLogsTotal)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary.opacity(0.6))
+                    }
+                }
+                .disabled(settings.isDemoMode)
+            } footer: {
+                Text(String(localized: "查看每次翻译的来源端、触发模块、模型通道、耗时、缓存命中与原文译文样本（不含 API Key）。"))
+            }
+        }
+        .navigationTitle("智能辅助")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showTranslationLogsSheet) {
+            AIAssistTranslationLogsSheet()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .task {
+            await manager.fetchStatus()
+            await manager.fetchTranslationLogs(limit: 40)
+        }
+    }
+
+    private var mainEngineFooterText: String {
+        if let err = manager.syncError {
+            return err
+        }
+        if settings.isDemoMode {
+            return String(localized: "演示模式下仅预览开关状态，配对网关后实时生效。")
+        }
+        if !manager.isAvailable && manager.prefs.resolvedEngineMode == .builtin {
+            return String(localized: "当前 Antigravity 版本不支持原生 GetModelResponse 接口，您可点进上方配置自有 API Key 继续使用全部智能辅助能力。")
+        }
+        if !manager.isAvailable {
+            return String(localized: "请点进上方配置自有 API Key 后开启翻译；除非您主动选择 Antigravity 内置通道，否则不会使用内置接口。")
+        }
+        return String(localized: "在二级页配置自有 API Key；除非主动选择 Antigravity 内置，否则不会默认启用内置通道。")
+    }
+}
+
+// MARK: - 二级子页：推理通道与自有 API Key 配置
+
+struct AIAssistEngineSettingsView: View {
+    var target: AIAssistChannelTarget = .translation
+
+    @State private var manager = AIAssistManager.shared
+    @State private var settings = AppSettings.shared
+
+    @State private var followTranslationChannel: Bool = false
+    @State private var selectedEngineMode: AIAssistEngineMode = .openai
+    @State private var draftApiKey: String = ""
+    @State private var draftBaseURL: String = ""
+    @State private var draftModel: String = ""
+    @State private var revealApiKey: Bool = false
+    @State private var showRemoteModelSheet: Bool = false
+
+    private var isNextPromptTarget: Bool {
+        target == .nextPrompt
+    }
+
+    private var activeProviderSpec: AIAssistProviderSpec? {
+        manager.providerSpec(for: selectedEngineMode)
+    }
+
+    private var gatewayEndpointPresets: [AIAssistEndpointPreset] {
+        activeProviderSpec?.endpointPresets ?? []
+    }
+
+    private var modelQuickPresets: [String] {
+        activeProviderSpec?.recommendedModels ?? []
+    }
+
+    private var currentSlotKey: String {
+        manager.originSlotKey(mode: selectedEngineMode, baseURL: draftBaseURL)
+    }
+
+    private var currentSlotSavedMaskedKey: String? {
+        manager.savedMaskedKey(for: selectedEngineMode, baseURL: draftBaseURL)
+    }
+
+    private var hasCachedRemoteModelsForCurrentSlot: Bool {
+        !manager.remoteModels.isEmpty && manager.remoteModelsSlotKey == currentSlotKey
+    }
+
+    private func localizedProviderTitle(for spec: AIAssistProviderSpec) -> String {
+        switch spec.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "builtin":
+            return AIAssistEngineMode.builtin.displayTitle
+        case "gemini", "google":
+            return AIAssistEngineMode.gemini.displayTitle
+        case "openai", "openai-compatible", "compatible":
+            return AIAssistEngineMode.openai.displayTitle
+        case "anthropic", "claude":
+            return AIAssistEngineMode.anthropic.displayTitle
+        default:
+            return spec.name
+        }
+    }
+
+    private var selectedProviderTitle: String {
+        if isNextPromptTarget && followTranslationChannel {
+            return String(localized: "跟随翻译通道")
+        }
+        if let spec = activeProviderSpec {
+            return localizedProviderTitle(for: spec)
+        }
+        return selectedEngineMode.displayTitle
+    }
+
+    private var activeEffectiveModelText: String {
+        isNextPromptTarget ? manager.nextPromptModelName : manager.modelName
+    }
+
+    var body: some View {
+        Form {
+            Section(
+                header: Text(String(localized: "引擎来源")),
+                footer: Text(engineFooterText)
+            ) {
+                HStack(spacing: 8) {
+                    Text(String(localized: "服务商"))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                    Spacer(minLength: 8)
+                    Menu {
+                        if isNextPromptTarget {
+                            let inheritTitle = String(localized: "跟随翻译通道")
+                            Button {
+                                selectFollowTranslation()
+                            } label: {
+                                if followTranslationChannel {
+                                    Label(inheritTitle, systemImage: "checkmark")
+                                } else {
+                                    Text(inheritTitle)
+                                }
+                            }
+                        }
+                        ForEach(manager.availableProviders) { spec in
+                            let mode = AIAssistEngineMode.from(spec.id)
+                            let title = localizedProviderTitle(for: spec)
+                            Button {
+                                selectEngineMode(mode)
+                            } label: {
+                                if !followTranslationChannel && selectedEngineMode == mode {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Text(title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(selectedProviderTitle)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.secondary.opacity(0.75))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(settings.isDemoMode)
+                }
+
+                HStack(spacing: 8) {
+                    Text(String(localized: "当前生效模型"))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 8)
+                    Text(activeEffectiveModelText)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .multilineTextAlignment(.trailing)
+                }
+
+                if !followTranslationChannel && selectedEngineMode == .builtin {
+                    let serverNotice = (manager.providerSpec(for: .builtin)?.notice ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let noticeText = serverNotice.isEmpty
+                        ? String(localized: "说明：Antigravity 内置引擎通过本地 language_server 的 GetModelResponse RPC 调用轻量模型执行翻译/推理，会消耗少量 Antigravity 订阅额度。如果您担心额度或账号风控风险，建议选择 OpenAI 兼容、Gemini 或 Anthropic 等自定义推理/翻译引擎。")
+                        : serverNotice
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.orange)
+                            .padding(.top, 1)
+                        Text(noticeText)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(Color.orange.opacity(0.35), lineWidth: 0.7)
+                    )
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                }
+
+                if isNextPromptTarget && followTranslationChannel && !manager.prefs.nextPromptFollowsTranslation {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task {
+                            await manager.updateCustomEngine(
+                                target: .nextPrompt,
+                                followTranslation: true,
+                                mode: .builtin,
+                                baseURL: "",
+                                model: "",
+                                newApiKey: nil,
+                                testConnection: false
+                            )
+                        }
+                    } label: {
+                        Text(String(localized: "保存为跟随翻译通道"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(settings.isDemoMode)
+                } else if !followTranslationChannel && selectedEngineMode == .builtin && (isNextPromptTarget ? (manager.prefs.nextPromptFollowsTranslation || manager.prefs.resolvedNextPromptEngineMode != .builtin) : (manager.prefs.resolvedEngineMode != .builtin)) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task {
+                            await manager.updateCustomEngine(
+                                target: target,
+                                followTranslation: false,
+                                mode: .builtin,
+                                baseURL: "",
+                                model: "",
+                                newApiKey: nil,
+                                testConnection: false
+                            )
+                        }
+                    } label: {
+                        Text(String(localized: "切换为 Antigravity 内置通道"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(settings.isDemoMode)
+                }
+            }
+
+            if !followTranslationChannel && selectedEngineMode != .builtin {
+                if !gatewayEndpointPresets.isEmpty {
+                    Section(header: Text(String(localized: "网关下发的服务商预设"))) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(gatewayEndpointPresets) { preset in
+                                    let isSelected = draftBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                        == preset.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        let slotSaved = manager.savedSlotProfile(
+                                            for: selectedEngineMode,
+                                            baseURL: preset.baseUrl,
+                                            target: target
+                                        )
+                                        let savedURL = (slotSaved?.baseUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let savedModel = (slotSaved?.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                        draftBaseURL = savedURL.isEmpty ? preset.baseUrl : savedURL
+                                        draftModel = savedModel.isEmpty ? preset.defaultModel : savedModel
+                                        draftApiKey = ""
+                                        manager.clearTestFeedback()
+                                        manager.clearRemoteModels()
+                                    } label: {
+                                        Text(preset.label)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(isSelected ? .white : .indigo)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                Capsule()
+                                                    .fill(isSelected ? Color.indigo : Color.indigo.opacity(0.12))
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                Section(header: Text(String(localized: "凭据与接口"))) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: "API Key")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize()
+                            Spacer(minLength: 6)
+                            if let masked = currentSlotSavedMaskedKey, draftApiKey.isEmpty {
+                                HStack(spacing: 6) {
+                                    Text(String(localized: "已保存 \(masked)"))
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundColor(.green)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Button(String(localized: "清除")) {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        Task {
+                                            await manager.updateCustomEngine(
+                                                target: target,
+                                                followTranslation: false,
+                                                mode: selectedEngineMode,
+                                                baseURL: draftBaseURL,
+                                                model: draftModel,
+                                                newApiKey: "",
+                                                testConnection: false
+                                            )
+                                        }
+                                    }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.red)
+                                    .fixedSize()
+                                    .buttonStyle(.plain)
+                                }
+                            } else if draftApiKey.isEmpty {
+                                Text(String(localized: "本域未保存"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Group {
+                                if revealApiKey {
+                                    TextField(apiKeyPlaceholder, text: $draftApiKey)
+                                } else {
+                                    SecureField(apiKeyPlaceholder, text: $draftApiKey)
+                                }
+                            }
+                            .font(.system(size: 14, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: draftApiKey) { _, _ in
+                                manager.clearTestFeedback()
+                            }
+
+                            if !draftApiKey.isEmpty {
+                                Button {
+                                    draftApiKey = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                revealApiKey.toggle()
+                            } label: {
+                                Image(systemName: revealApiKey ? "eye.slash" : "eye")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(String(localized: "接口地址 Base URL（留空使用默认官方地址）"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextField(activeProviderSpec?.defaultBaseUrl ?? selectedEngineMode.defaultBaseURLPlaceholder, text: $draftBaseURL)
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: draftBaseURL) { _, _ in
+                                manager.clearTestFeedback()
+                                if manager.remoteModelsSlotKey != currentSlotKey {
+                                    manager.clearRemoteModels()
+                                }
+                            }
+                    }
+                    .padding(.vertical, 2)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(String(localized: "模型 ID"))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize()
+                            Spacer(minLength: 6)
+                            if activeProviderSpec?.supportsModelFetch ?? true {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    if hasCachedRemoteModelsForCurrentSlot {
+                                        showRemoteModelSheet = true
+                                    } else {
+                                        Task {
+                                            let ok = await manager.fetchRemoteModels(
+                                                mode: selectedEngineMode,
+                                                baseURL: draftBaseURL,
+                                                apiKeyInput: draftApiKey
+                                            )
+                                            if ok {
+                                                showRemoteModelSheet = true
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if manager.isFetchingRemoteModels {
+                                            ProgressView()
+                                                .controlSize(.mini)
+                                                .scaleEffect(0.75)
+                                        } else {
+                                            Image(systemName: "arrow.triangle.2.circlepath")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                        }
+                                        Text(
+                                            hasCachedRemoteModelsForCurrentSlot
+                                                ? String(localized: "选择模型 (\(manager.remoteModels.count))")
+                                                : String(localized: "拉取可用模型")
+                                        )
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.84)
+                                    }
+                                    .foregroundColor(.indigo)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.indigo.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(settings.isDemoMode || manager.isFetchingRemoteModels)
+                            }
+                        }
+
+                        TextField(activeProviderSpec?.defaultModel ?? selectedEngineMode.defaultModelPlaceholder, text: $draftModel)
+                            .font(.system(size: 14, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: draftModel) { _, _ in
+                                manager.clearTestFeedback()
+                            }
+
+                        if let fetchErr = manager.remoteModelsError, !fetchErr.isEmpty {
+                            Text(fetchErr)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !modelQuickPresets.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(modelQuickPresets, id: \.self) { m in
+                                        Button {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            draftModel = m
+                                        } label: {
+                                            Text(m)
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundColor(draftModel == m ? .indigo : .secondary)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3.5)
+                                                .background(
+                                                    Capsule()
+                                                        .fill(draftModel == m ? Color.indigo.opacity(0.14) : Color(uiColor: .tertiarySystemFill))
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            saveCustomConfig(testAfterSave: false)
+                        } label: {
+                            Text(String(localized: "仅保存"))
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(settings.isDemoMode || manager.isTestingConnection)
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            saveCustomConfig(testAfterSave: true)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if manager.isTestingConnection {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "bolt.horizontal.circle.fill")
+                                }
+                                Text(String(localized: "保存并测试"))
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.indigo)
+                        .disabled(settings.isDemoMode || manager.isTestingConnection)
+                    }
+                    .padding(.vertical, 2)
+
+                    if let testOk = manager.lastTestSucceeded, let msg = manager.lastTestMessage {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: testOk ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundColor(testOk ? .green : .red)
+                                .font(.system(size: 14))
+                            Text(msg)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(testOk ? .green : .red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .navigationTitle(isNextPromptTarget ? String(localized: "提示词建议通道") : String(localized: "翻译推理通道"))
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showRemoteModelSheet) {
+            AIAssistRemoteModelPickerSheet(
+                models: manager.remoteModels,
+                selectedModelID: draftModel,
+                isRefreshing: manager.isFetchingRemoteModels,
+                onRefresh: {
+                    Task {
+                        _ = await manager.fetchRemoteModels(
+                            mode: selectedEngineMode,
+                            baseURL: draftBaseURL,
+                            apiKeyInput: draftApiKey
+                        )
+                    }
+                }
+            ) { chosen in
+                draftModel = chosen
+                showRemoteModelSheet = false
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .task {
+            await manager.fetchStatus()
+            syncDraftFieldsFromManager()
+        }
+        .onDisappear {
+            manager.clearTestFeedback()
+        }
+    }
+
+    private var apiKeyPlaceholder: String {
+        if currentSlotSavedMaskedKey != nil {
+            return String(localized: "已保存在本机网关，留空仅在同域名复用")
+        }
+        if let ph = activeProviderSpec?.keyPlaceholder, !ph.isEmpty {
+            return ph
+        }
+        switch selectedEngineMode {
+        case .gemini:
+            return "AIzaSy..."
+        case .openai:
+            return "sk-..."
+        case .anthropic:
+            return "sk-ant-..."
+        case .builtin:
+            return ""
+        }
+    }
+
+    private var engineFooterText: String {
+        if let err = manager.syncError {
+            return err
+        }
+        if settings.isDemoMode {
+            return String(localized: "演示模式下仅预览开关状态，配对网关后实时生效。")
+        }
+        if selectedEngineMode != .builtin {
+            return String(localized: "API Key 仅以 0600 文件权限保存在您的电脑本机网关（~/.multigravity/ai_assist_prefs.json），按服务商与域名独立隔离、不回传明文，也不会在切换域名或厂商时复用。")
+        }
+        if !manager.isAvailable {
+            return String(localized: "当前 Antigravity 版本不支持原生 GetModelResponse 接口，您可在上方切换为自有 API Key 继续使用全部智能辅助能力。")
+        }
+        return String(localized: "当前已手动选择 Antigravity 内置通道执行；建议优先配置自有 API Key 独立计费。")
+    }
+
+    private func selectFollowTranslation() {
+        guard !followTranslationChannel else { return }
+        followTranslationChannel = true
+        manager.clearTestFeedback()
+        manager.clearRemoteModels()
+        draftApiKey = ""
+    }
+
+    private func selectEngineMode(_ newMode: AIAssistEngineMode) {
+        let wasFollowing = followTranslationChannel
+        guard wasFollowing || selectedEngineMode != newMode else { return }
+        followTranslationChannel = false
+        selectedEngineMode = newMode
+        // 安全红线：切换下拉框仅修改本地草稿，绝不自动 POST 网关，防止跨厂商复用/泄露 Key。
+        manager.clearTestFeedback()
+        manager.clearRemoteModels()
+        draftApiKey = ""
+        if newMode == .builtin {
+            return
+        }
+        let newSpec = manager.providerSpec(for: newMode)
+        let saved = manager.savedProfile(for: newMode, target: target)
+        let savedURL = (saved?.baseUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedModel = (saved?.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        draftBaseURL = savedURL.isEmpty ? (newSpec?.defaultBaseUrl ?? newMode.defaultBaseURLPlaceholder) : savedURL
+        draftModel = savedModel.isEmpty ? (newSpec?.defaultModel ?? newMode.defaultModelPlaceholder) : savedModel
+    }
+
+    private func syncDraftFieldsFromManager() {
+        if isNextPromptTarget {
+            followTranslationChannel = manager.prefs.nextPromptFollowsTranslation
+            selectedEngineMode = followTranslationChannel ? .openai : manager.prefs.resolvedNextPromptEngineMode
+            let spec = manager.providerSpec(for: selectedEngineMode)
+            let saved = manager.savedProfile(for: selectedEngineMode, target: .nextPrompt)
+            draftBaseURL = (saved?.baseUrl ?? manager.prefs.nextPromptCustomBaseUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            draftModel = (saved?.model ?? manager.prefs.nextPromptCustomModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !followTranslationChannel && selectedEngineMode != .builtin {
+                if draftBaseURL.isEmpty {
+                    draftBaseURL = spec?.defaultBaseUrl ?? selectedEngineMode.defaultBaseURLPlaceholder
+                }
+                if draftModel.isEmpty {
+                    draftModel = spec?.defaultModel ?? selectedEngineMode.defaultModelPlaceholder
+                }
+            }
+        } else {
+            followTranslationChannel = false
+            selectedEngineMode = manager.prefs.resolvedEngineMode
+            let spec = manager.providerSpec(for: selectedEngineMode)
+            let saved = manager.savedProfile(for: selectedEngineMode, target: .translation)
+            draftBaseURL = (saved?.baseUrl ?? manager.prefs.customBaseUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            draftModel = (saved?.model ?? manager.prefs.customModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if selectedEngineMode != .builtin {
+                if draftBaseURL.isEmpty {
+                    draftBaseURL = spec?.defaultBaseUrl ?? selectedEngineMode.defaultBaseURLPlaceholder
+                }
+                if draftModel.isEmpty {
+                    draftModel = spec?.defaultModel ?? selectedEngineMode.defaultModelPlaceholder
+                }
+            }
+        }
+    }
+
+    private func saveCustomConfig(testAfterSave: Bool) {
+        let trimmedNewKey = draftApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyParam: String? = trimmedNewKey.isEmpty ? nil : trimmedNewKey
+        Task {
+            await manager.updateCustomEngine(
+                target: target,
+                followTranslation: isNextPromptTarget && followTranslationChannel,
+                mode: selectedEngineMode,
+                baseURL: draftBaseURL,
+                model: draftModel,
+                newApiKey: keyParam,
+                testConnection: testAfterSave
+            )
+            if manager.syncError == nil && !trimmedNewKey.isEmpty {
+                draftApiKey = ""
+            }
+        }
+    }
+}
+
+private struct AIAssistRemoteModelPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let models: [AIAssistRemoteModelItem]
+    let selectedModelID: String
+    let isRefreshing: Bool
+    let onRefresh: () -> Void
+    let onSelect: (String) -> Void
+
+    @State private var query: String = ""
+
+    private var filtered: [AIAssistRemoteModelItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return models }
+        return models.filter {
+            $0.id.lowercased().contains(q) || $0.displayName.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered) { item in
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onSelect(item.id)
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.id)
+                                .font(.system(size: 14, weight: .medium, design: .monospaced))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            if item.displayName != item.id {
+                                Text(item.displayName)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 6)
+                        if item.id == selectedModelID {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundColor(.indigo)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .searchable(text: $query, prompt: String(localized: "搜索模型 ID..."))
+            .navigationTitle(String(localized: "选择可用模型"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "关闭")) {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        onRefresh()
+                    } label: {
+                        if isRefreshing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(isRefreshing)
+                    .accessibilityLabel(String(localized: "刷新"))
+                }
+            }
+        }
+    }
+}
+
+private struct AIAssistTranslationLogsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var manager = AIAssistManager.shared
+    @State private var selectedModule: String = ""
+    @State private var onlyErrors: Bool = false
+
+    private var sortedModules: [(String, Int)] {
+        manager.translationLogsByModule.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            return lhs.key < rhs.key
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !sortedModules.isEmpty {
+                    Section(header: Text(String(localized: "按触发模块筛选"))) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                moduleChip(label: String(localized: "全部 (\(manager.translationLogsTotal))"), module: "")
+                                ForEach(sortedModules, id: \.0) { mod, cnt in
+                                    moduleChip(label: "\(mod) (\(cnt))", module: mod)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        Toggle(String(localized: "仅看失败记录"), isOn: $onlyErrors)
+                            .onChange(of: onlyErrors) { _, _ in
+                                reload()
+                            }
+                    }
+                }
+
+                Section(header: Text(String(localized: "最近记录 (\(manager.translationLogs.count))"))) {
+                    if manager.isLoadingTranslationLogs && manager.translationLogs.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                            Spacer()
+                        }
+                    } else if manager.translationLogs.isEmpty {
+                        Text(String(localized: "暂无翻译日志记录"))
+                            .foregroundColor(.secondary)
+                            .font(.footnote)
+                    } else {
+                        ForEach(manager.translationLogs) { entry in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Text(entry.module)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.indigo)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.indigo.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+
+                                    Text(entry.client)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 4))
+
+                                    if let kind = entry.kind, !kind.isEmpty {
+                                        Text(kind)
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(.secondary)
+                                    }
+
+                                    Spacer()
+
+                                    Text(statusText(entry.status))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundColor(statusColor(entry.status))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(statusColor(entry.status).opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                                }
+
+                                let meta = [
+                                    entry.provider ?? entry.engineMode ?? "",
+                                    entry.model ?? "",
+                                    entry.targetLang ?? "",
+                                    "\(entry.durationMs)ms",
+                                    "\(entry.translated)/\(entry.requested)" + (entry.cacheHits > 0 ? " (\(String(localized: "缓存")) \(entry.cacheHits))" : ""),
+                                    shortTime(entry.timestamp)
+                                ].filter { !$0.isEmpty }.joined(separator: " · ")
+
+                                Text(meta)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+
+                                if let err = entry.error, !err.isEmpty {
+                                    Text(err)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.red)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                if let samples = entry.samples, !samples.isEmpty {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        ForEach(Array(samples.enumerated()), id: \.offset) { _, s in
+                                            Group {
+                                                if let tr = s.translated, !tr.isEmpty {
+                                                    Text("\(s.source) → \(tr)")
+                                                } else {
+                                                    Text(s.source)
+                                                }
+                                            }
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.primary.opacity(0.85))
+                                            .lineLimit(3)
+                                        }
+                                    }
+                                    .padding(.top, 2)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(String(localized: "翻译日志"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "关闭")) { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        reload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    Button(role: .destructive) {
+                        Task {
+                            await manager.clearTranslationLogs()
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                }
+            }
+            .task {
+                reload()
+            }
+        }
+    }
+
+    private func moduleChip(label: String, module: String) -> some View {
+        Button {
+            selectedModule = module
+            reload()
+        } label: {
+            Text(label)
+                .font(.system(size: 11.5, weight: selectedModule == module ? .semibold : .regular, design: .monospaced))
+                .foregroundColor(selectedModule == module ? .indigo : .secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(selectedModule == module ? Color.indigo.opacity(0.15) : Color(uiColor: .tertiarySystemFill))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func reload() {
+        Task {
+            await manager.fetchTranslationLogs(
+                limit: 80,
+                module: selectedModule,
+                status: onlyErrors ? "error" : ""
+            )
+        }
+    }
+
+    private func statusText(_ st: String) -> String {
+        switch st {
+        case "ok": return String(localized: "成功")
+        case "fallback_ok": return String(localized: "兜底成功")
+        case "cache_hit": return String(localized: "命中缓存")
+        case "skipped": return String(localized: "已跳过")
+        case "error": return String(localized: "失败")
+        default: return st
+        }
+    }
+
+    private func statusColor(_ st: String) -> Color {
+        switch st {
+        case "ok", "fallback_ok": return .green
+        case "cache_hit": return .blue
+        case "skipped": return .orange
+        case "error": return .red
+        default: return .secondary
+        }
+    }
+
+    private func shortTime(_ iso: String) -> String {
+        let fmt = ISO8601DateFormatter()
+        if let d = fmt.date(from: iso) {
+            let out = DateFormatter()
+            out.dateFormat = "HH:mm:ss"
+            return out.string(from: d)
+        }
+        return iso
+    }
+}

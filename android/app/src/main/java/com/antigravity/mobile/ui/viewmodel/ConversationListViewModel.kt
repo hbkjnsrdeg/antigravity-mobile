@@ -1,0 +1,3023 @@
+package com.antigravity.mobile.ui.viewmodel
+
+import com.antigravity.mobile.ui.util.loc
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.antigravity.mobile.data.model.CockpitQuotaResponse
+import com.antigravity.mobile.data.model.TokenHistoryResponse
+import com.antigravity.mobile.data.model.ConversationItem
+import com.antigravity.mobile.data.model.ConversationSearchResult
+import com.antigravity.mobile.data.model.GatewayCompatStore
+import com.antigravity.mobile.data.model.GatewayFeature
+import com.antigravity.mobile.data.model.GlobalBackgroundTaskItem
+import com.antigravity.mobile.data.model.ConversationStatus
+import com.antigravity.mobile.data.model.LocalDraftSession
+import com.antigravity.mobile.data.model.ProjectItem
+import com.antigravity.mobile.data.model.TrajectorySummary
+import com.antigravity.mobile.data.service.ApiClient
+import com.antigravity.mobile.data.service.CacheManager
+import com.antigravity.mobile.data.service.ConditionalConversationsResult
+import com.antigravity.mobile.data.service.ConnectionManager
+import com.antigravity.mobile.data.service.ConversationEventsClient
+import com.antigravity.mobile.data.service.PreferencesManager
+import com.antigravity.mobile.data.service.SummariesDeltaEvent
+import com.antigravity.mobile.data.service.fetchConversationOrder
+import com.antigravity.mobile.data.service.setCascadeStarred
+import com.antigravity.mobile.data.service.updateConversationOrder
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.decodeFromJsonElement
+import java.net.URI
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/** While the gateway event socket is up, pushed hints drive refreshes and polling only runs this slowly. */
+private const val EVENTS_SAFETY_POLL_MS = 60_000L
+
+/** Cooldown window for background list reordering so concurrent running sessions don't swap rows rapidly. */
+private const val REORDER_COOLDOWN_MS = 8_000L
+
+/** Auto-refresh interval for Token History tab (1 hour). */
+private const val TOKEN_HISTORY_REFRESH_INTERVAL_MS = 60L * 60L * 1000L
+
+/** Auto-refresh interval for /gateway/models catalog (20s; gateway caches upstream models 5m so non-forced GET is instant and keeps cross-device model prefs synced). */
+private const val MODEL_CATALOG_REFRESH_INTERVAL_MS = 20_000L
+
+sealed interface ConversationListUiState {
+    data object Loading : ConversationListUiState
+    data class Success(val conversations: List<ConversationItem>) : ConversationListUiState
+    data class Error(val message: String) : ConversationListUiState
+}
+
+sealed interface WorkspaceFilter {
+    data object Chat : WorkspaceFilter
+    data object Starred : WorkspaceFilter
+    data class Workspace(val name: String) : WorkspaceFilter
+    data object Archived : WorkspaceFilter
+
+    val displayName: String
+        get() = when (this) {
+            is Chat -> "Chat"
+            is Starred -> "已星标".loc
+            is Workspace -> name
+            is Archived -> "已归档".loc
+        }
+
+    val isPureChat: Boolean
+        get() = this is Chat
+
+    val isStarred: Boolean
+        get() = this is Starred
+
+    val isArchived: Boolean
+        get() = this is Archived
+
+    fun matches(item: ConversationItem): Boolean = when (this) {
+        is Chat -> !item.isArchived && item.isPureChat
+        is Starred -> !item.isArchived && item.isStarred
+        is Workspace -> !item.isArchived && !item.isPureChat && item.workspaceName == name
+        is Archived -> item.isArchived
+    }
+}
+
+data class WorkspaceFilterOption(
+    val filter: WorkspaceFilter,
+    val count: Int,
+    val latestModifiedMs: Long,
+    val isScheduledTask: Boolean = false
+)
+
+data class BranchGroup(
+    val root: ConversationItem,
+    val branches: List<ConversationItem>
+)
+
+enum class StatusQuickFilter(val rawKey: String) {
+    ALL("all"),
+    RUNNING("running"),
+    NEEDS_ACTION("needsAction"),
+    COMPLETED("completed"),
+    DRAFT("draft");
+
+    val title: String
+        get() = when (this) {
+            ALL -> "全部".loc
+            RUNNING -> "运行中".loc
+            NEEDS_ACTION -> "待处理".loc
+            COMPLETED -> "已完成".loc
+            DRAFT -> "草稿".loc
+        }
+
+    fun matches(item: ConversationItem, hasLocalDraft: Boolean): Boolean = when (this) {
+        ALL -> true
+        RUNNING -> item.isWorking
+        NEEDS_ACTION -> item.status.needsAction || item.status.isError
+        DRAFT -> item.isDraft || hasLocalDraft
+        COMPLETED -> !item.isDraft && !hasLocalDraft && !item.isWorking && !item.status.needsAction && !item.status.isError
+    }
+}
+
+data class StatusFilterCounts(
+    val all: Int = 0,
+    val running: Int = 0,
+    val needsAction: Int = 0,
+    val completed: Int = 0,
+    val draft: Int = 0
+) {
+    fun countFor(filter: StatusQuickFilter): Int = when (filter) {
+        StatusQuickFilter.ALL -> all
+        StatusQuickFilter.RUNNING -> running
+        StatusQuickFilter.NEEDS_ACTION -> needsAction
+        StatusQuickFilter.COMPLETED -> completed
+        StatusQuickFilter.DRAFT -> draft
+    }
+}
+
+data class WorkspaceSection(
+    val folderId: String,
+    val displayName: String,
+    val subtitle: String? = null,
+    val workspaceName: String,
+    val workspaceUri: String? = null,
+    val projectId: String? = null,
+    val isPureChat: Boolean = false,
+    val isScheduledTask: Boolean = false,
+    val activeCount: Int = 0,
+    val runningCount: Int = 0,
+    val needsActionCount: Int = 0,
+    val errorCount: Int = 0,
+    val unreadCount: Int = 0,
+    val draftCount: Int = 0,
+    val totalCount: Int = 0,
+    val groups: List<BranchGroup> = emptyList(),
+    val visibleGroups: List<BranchGroup> = emptyList(),
+    val hiddenGroups: List<BranchGroup> = emptyList(),
+    val visibleItems: List<ConversationItem> = emptyList(),
+    val hiddenOverflowCount: Int = 0,
+    val isCollapsed: Boolean = false,
+    val isExpandedOverflow: Boolean = false,
+    val isPinned: Boolean = false,
+    val hasCustomOrder: Boolean = false
+) {
+    val id: String get() = folderId
+}
+
+/**
+ * Pure manual-order & workspace-grouping algorithms mirroring Desktop Web and iOS
+ * (`ConversationManualOrder.swift` + `ConversationListViewModel.makeWorkspaceSections`).
+ */
+object WorkbenchGroupingEngine {
+    const val DEFAULT_FOLDER_VISIBLE_CAP = 5
+    const val FOLDER_OVERFLOW_THRESHOLD = 6
+
+    private data class OrderBucket(
+        val folderId: String,
+        val isPinned: Boolean,
+        val isArchived: Boolean,
+        val isDraft: Boolean
+    )
+
+    fun overflowFolderKey(folderId: String, isArchivedScope: Boolean): String =
+        if (isArchivedScope) "archived:$folderId" else folderId
+
+    fun savedOrder(forItem: ConversationItem, ranks: Map<String, List<String>>): List<String> {
+        ranks[forItem.manualFolderId]?.let { return it }
+        forItem.workspaceUri?.takeIf { it.isNotBlank() }?.let { uri ->
+            ranks["folder:$uri"]?.let { return it }
+        }
+        ranks["name:${forItem.workspaceName}"]?.let { return it }
+        return ranks["__flat__"].orEmpty()
+    }
+
+    fun hasSavedOrder(
+        folderId: String,
+        sample: ConversationItem?,
+        ranks: Map<String, List<String>>
+    ): Boolean {
+        if (!ranks[folderId].isNullOrEmpty()) return true
+        if (sample == null) return false
+        val direct = ranks[sample.manualFolderId]
+            ?: sample.workspaceUri?.takeIf { it.isNotBlank() }?.let { ranks["folder:$it"] }
+            ?: ranks["name:${sample.workspaceName}"]
+        return !direct.isNullOrEmpty()
+    }
+
+    fun removingOrder(
+        folderId: String,
+        items: List<ConversationItem>,
+        ranks: Map<String, List<String>>
+    ): Map<String, List<String>> {
+        val next = ranks.toMutableMap()
+        next.remove(folderId)
+        for (item in items) {
+            if (item.manualFolderId != folderId) continue
+            item.workspaceUri?.takeIf { it.isNotBlank() }?.let { next.remove("folder:$it") }
+            if (!item.isPureChat && item.workspaceName.isNotBlank()) {
+                next.remove("name:${item.workspaceName}")
+            }
+        }
+        return next
+    }
+
+    fun merging(visibleOrder: List<String>, intoSavedOrder: List<String>): List<String> {
+        val visible = visibleOrder.toHashSet()
+        val pending = visibleOrder.iterator()
+        val preserved = ArrayList<String>(intoSavedOrder.size + visibleOrder.size)
+        for (id in intoSavedOrder) {
+            if (visible.contains(id)) {
+                if (pending.hasNext()) preserved.add(pending.next())
+            } else {
+                preserved.add(id)
+            }
+        }
+        while (pending.hasNext()) {
+            preserved.add(pending.next())
+        }
+        return preserved
+    }
+
+    fun <T> applyingOrderedIds(
+        savedIds: List<String>,
+        elements: List<T>,
+        idSelector: (T) -> String
+    ): List<T> {
+        if (savedIds.isEmpty() || elements.size <= 1) return elements
+        val rankById = HashMap<String, Int>(savedIds.size * 2)
+        savedIds.forEachIndexed { idx, id ->
+            if (!rankById.containsKey(id)) rankById[id] = idx
+        }
+        return elements.withIndex().sortedWith(
+            compareBy<IndexedValue<T>> { rankById[idSelector(it.value)] ?: -1 }
+                .thenBy { it.index }
+        ).map { it.value }
+    }
+
+    fun applyingManualConversationOrder(
+        ranks: Map<String, List<String>>,
+        creationOrder: List<ConversationItem>
+    ): List<ConversationItem> {
+        if (ranks.isEmpty() || creationOrder.size <= 1) return creationOrder
+        val slotsByBucket = LinkedHashMap<OrderBucket, MutableList<Int>>()
+        creationOrder.forEachIndexed { idx, item ->
+            val bucket = OrderBucket(
+                folderId = item.manualFolderId,
+                isPinned = item.isPinned,
+                isArchived = item.isArchived,
+                isDraft = item.isDraft
+            )
+            slotsByBucket.getOrPut(bucket) { mutableListOf() }.add(idx)
+        }
+        val result = creationOrder.toMutableList()
+        for ((bucket, slots) in slotsByBucket) {
+            if (bucket.isDraft || bucket.isPinned || slots.size <= 1) continue
+            val saved = savedOrder(creationOrder[slots[0]], ranks)
+            if (saved.isEmpty()) continue
+            val rankById = HashMap<String, Int>(saved.size * 2)
+            saved.forEachIndexed { idx, id ->
+                if (!rankById.containsKey(id)) rankById[id] = idx
+            }
+            val orderedSlots = slots.sortedWith(
+                compareBy<Int> { rankById[creationOrder[it].id] ?: -1 }
+                    .thenBy { it }
+            )
+            for (i in slots.indices) {
+                result[slots[i]] = creationOrder[orderedSlots[i]]
+            }
+        }
+        return result
+    }
+
+    fun computeStatusFilterCounts(
+        items: List<ConversationItem>,
+        hasLocalDraft: (String) -> Boolean
+    ): StatusFilterCounts {
+        var running = 0
+        var needsAction = 0
+        var completed = 0
+        var draft = 0
+        for (item in items) {
+            val isDraftItem = item.isDraft || hasLocalDraft(item.id)
+            if (item.isWorking) running++
+            if (item.status.needsAction || item.status.isError) needsAction++
+            if (isDraftItem) draft++
+            if (!isDraftItem && !item.isWorking && !item.status.needsAction && !item.status.isError) {
+                completed++
+            }
+        }
+        return StatusFilterCounts(
+            all = items.size,
+            running = running,
+            needsAction = needsAction,
+            completed = completed,
+            draft = draft
+        )
+    }
+
+    fun filterByStatus(
+        items: List<ConversationItem>,
+        filter: StatusQuickFilter,
+        hasLocalDraft: (String) -> Boolean
+    ): List<ConversationItem> {
+        if (filter == StatusQuickFilter.ALL) return items
+        return items.filter { item ->
+            filter.matches(item, hasLocalDraft = item.isDraft || hasLocalDraft(item.id))
+        }
+    }
+
+    private fun shortenedFolderPath(uri: String?, fallbackId: String): String? {
+        if (!uri.isNullOrBlank()) {
+            val rawPath = runCatching { URI(uri).path }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: uri.removePrefix("file://")
+            val components = rawPath.split('/').filter { it.isNotEmpty() }
+            if (components.size >= 2) {
+                return components.takeLast(2).joinToString("/")
+            }
+            if (rawPath.isNotBlank()) return rawPath
+        }
+        val suffix = fallbackId.substringAfterLast(':', "")
+        return suffix.takeIf { it.isNotEmpty() }?.take(8)
+    }
+
+    fun buildWorkspaceSections(
+        items: List<ConversationItem>,
+        sortOrder: String,
+        pinnedFolderIds: Set<String>,
+        customFolderOrder: List<String>,
+        collapsedFolderIds: Set<String>,
+        expandedOverflowFolderKeys: Set<String>,
+        manualConversationRanks: Map<String, List<String>>,
+        isArchivedScope: Boolean = false,
+        isSearchOrStatusFiltered: Boolean = false,
+        forceExpandedAll: Boolean = false,
+        hasLocalDraft: (String) -> Boolean = { false },
+        visibleCap: Int = DEFAULT_FOLDER_VISIBLE_CAP
+    ): List<WorkspaceSection> {
+        val allGroups = ConversationListViewModel.groupConversationsWithBranches(items)
+        if (allGroups.isEmpty()) return emptyList()
+
+        class RawBucket(
+            val folderId: String,
+            val displayName: String,
+            val workspaceName: String,
+            var workspaceUri: String?,
+            var projectId: String?,
+            val isPureChat: Boolean,
+            var isScheduledTask: Boolean,
+            var latestActivityMs: Long,
+            var earliestCreatedMs: Long,
+            val groups: MutableList<BranchGroup> = mutableListOf()
+        )
+
+        val bucketOrder = ArrayList<String>()
+        val buckets = LinkedHashMap<String, RawBucket>()
+
+        for (group in allGroups) {
+            val root = group.root
+            val folderId = root.manualFolderId
+            val isChat = folderId == ConversationItem.MANUAL_CHAT_FOLDER_ID || root.isPureChat
+            val title = if (isChat) {
+                "独立会话".loc
+            } else {
+                root.workspaceName.trim().ifEmpty { "工作区".loc }
+            }
+            val activityMs = root.lastModifiedEpochMs
+            val createdMs = root.createdAtEpochMs
+            val existing = buckets[folderId]
+            if (existing != null) {
+                if (existing.workspaceUri.isNullOrBlank() && !root.workspaceUri.isNullOrBlank()) {
+                    existing.workspaceUri = root.workspaceUri
+                }
+                if (existing.projectId.isNullOrBlank() && !root.projectId.isNullOrBlank()) {
+                    existing.projectId = root.projectId
+                }
+                if (!isChat && root.isScheduledTask) {
+                    existing.isScheduledTask = true
+                }
+                if (activityMs > existing.latestActivityMs) existing.latestActivityMs = activityMs
+                if (createdMs in 1 until existing.earliestCreatedMs || existing.earliestCreatedMs <= 0L) {
+                    if (createdMs > 0L) existing.earliestCreatedMs = createdMs
+                }
+                existing.groups.add(group)
+            } else {
+                bucketOrder.add(folderId)
+                buckets[folderId] = RawBucket(
+                    folderId = folderId,
+                    displayName = title,
+                    workspaceName = if (isChat) "Chat" else root.workspaceName,
+                    workspaceUri = root.workspaceUri,
+                    projectId = root.projectId,
+                    isPureChat = isChat,
+                    isScheduledTask = !isChat && root.isScheduledTask,
+                    latestActivityMs = activityMs,
+                    earliestCreatedMs = createdMs,
+                    groups = mutableListOf(group)
+                )
+            }
+        }
+
+        val rawList = bucketOrder.mapNotNull { buckets[it] }
+        val titleCounts = HashMap<String, Int>()
+        for (b in rawList) {
+            titleCounts[b.displayName] = (titleCounts[b.displayName] ?: 0) + 1
+        }
+
+        val savedFolderSet = customFolderOrder.toHashSet()
+        val sortByCreation = sortOrder == PreferencesManager.SORT_ORDER_CREATED
+
+        fun sortBaseline(list: List<RawBucket>): List<RawBucket> {
+            return list.sortedWith { a, b ->
+                val aBottomChat = a.isPureChat && !pinnedFolderIds.contains(a.folderId) && !savedFolderSet.contains(a.folderId)
+                val bBottomChat = b.isPureChat && !pinnedFolderIds.contains(b.folderId) && !savedFolderSet.contains(b.folderId)
+                if (aBottomChat != bBottomChat) return@sortedWith if (aBottomChat) 1 else -1
+                val aTime = if (sortByCreation) a.earliestCreatedMs else a.latestActivityMs
+                val bTime = if (sortByCreation) b.earliestCreatedMs else b.latestActivityMs
+                if (aTime != bTime) return@sortedWith bTime.compareTo(aTime)
+                val nameCmp = a.displayName.compareTo(b.displayName, ignoreCase = true)
+                if (nameCmp != 0) return@sortedWith nameCmp
+                a.folderId.compareTo(b.folderId)
+            }
+        }
+
+        val pinnedBase = sortBaseline(rawList.filter { pinnedFolderIds.contains(it.folderId) })
+        val pinnedOrdered = applyingOrderedIds(customFolderOrder, pinnedBase) { it.folderId }
+
+        val unpinnedBase = sortBaseline(rawList.filter { !pinnedFolderIds.contains(it.folderId) })
+        val chatAtBottom = unpinnedBase.filter { it.isPureChat && !savedFolderSet.contains(it.folderId) }
+        val regularUnpinned = unpinnedBase.filter { !(it.isPureChat && !savedFolderSet.contains(it.folderId)) }
+        val unpinnedOrdered = applyingOrderedIds(customFolderOrder, regularUnpinned) { it.folderId } + chatAtBottom
+
+        val orderedBuckets = pinnedOrdered + unpinnedOrdered
+        val overflowThreshold = visibleCap + 1
+
+        return orderedBuckets.map { bucket ->
+            val collapsed = if (forceExpandedAll) false else collapsedFolderIds.contains(bucket.folderId)
+            val overflowKey = overflowFolderKey(bucket.folderId, isArchivedScope)
+            val isOverflowExpandedRaw = expandedOverflowFolderKeys.contains(overflowKey)
+            val exceedsCap = bucket.groups.size >= overflowThreshold
+            val shouldTruncate = !isSearchOrStatusFiltered && !isOverflowExpandedRaw && exceedsCap
+            val visibleGroups = if (shouldTruncate) bucket.groups.take(visibleCap) else bucket.groups
+            val hiddenGroups = if (shouldTruncate) bucket.groups.drop(visibleCap) else emptyList()
+
+            var runningCount = 0
+            var needsActionCount = 0
+            var errorCount = 0
+            var unreadCount = 0
+            var draftCount = 0
+            var activeCount = 0
+            for (g in bucket.groups) {
+                val allInGroup = buildList(1 + g.branches.size) {
+                    add(g.root)
+                    addAll(g.branches)
+                }
+                for (c in allInGroup) {
+                    if (c.isWorking) runningCount++
+                    if (c.status.needsAction) needsActionCount++
+                    if (c.status.isError) errorCount++
+                    if (c.isUnread) unreadCount++
+                    if (c.isDraft || hasLocalDraft(c.id)) draftCount++
+                    if (c.isWorking || c.status.needsAction || c.status.isError) activeCount++
+                }
+            }
+
+            val subtitle = if ((titleCounts[bucket.displayName] ?: 0) > 1) {
+                shortenedFolderPath(bucket.workspaceUri, bucket.folderId)
+            } else {
+                null
+            }
+            val hasCustom = hasSavedOrder(
+                folderId = bucket.folderId,
+                sample = bucket.groups.firstOrNull()?.root,
+                ranks = manualConversationRanks
+            )
+
+            WorkspaceSection(
+                folderId = bucket.folderId,
+                displayName = bucket.displayName,
+                subtitle = subtitle,
+                workspaceName = bucket.workspaceName,
+                workspaceUri = bucket.workspaceUri,
+                projectId = bucket.projectId,
+                isPureChat = bucket.isPureChat,
+                isScheduledTask = bucket.isScheduledTask,
+                activeCount = activeCount,
+                runningCount = runningCount,
+                needsActionCount = needsActionCount,
+                errorCount = errorCount,
+                unreadCount = unreadCount,
+                draftCount = draftCount,
+                totalCount = bucket.groups.size,
+                groups = bucket.groups,
+                visibleGroups = visibleGroups,
+                hiddenGroups = hiddenGroups,
+                visibleItems = visibleGroups.map { it.root },
+                hiddenOverflowCount = hiddenGroups.size,
+                isCollapsed = collapsed,
+                isExpandedOverflow = isOverflowExpandedRaw && exceedsCap,
+                isPinned = pinnedFolderIds.contains(bucket.folderId),
+                hasCustomOrder = hasCustom
+            )
+        }
+    }
+}
+
+class ConversationListViewModel(
+    private val apiClient: ApiClient,
+    val prefs: PreferencesManager,
+    val cacheManager: CacheManager? = null,
+    private val liveActivityManager: com.antigravity.mobile.data.service.LiveActivityNotificationManager? = null,
+    val connectionManager: ConnectionManager? = null,
+    private val draftSyncManager: com.antigravity.mobile.data.service.DraftSyncManager? = null
+) : ViewModel() {
+
+    val draftSyncRevision: StateFlow<Long> =
+        draftSyncManager?.draftRevision ?: MutableStateFlow(0L).asStateFlow()
+
+    private val _uiState = MutableStateFlow<ConversationListUiState>(ConversationListUiState.Loading)
+    val uiState: StateFlow<ConversationListUiState> = _uiState.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _expandedBranchParentIds = MutableStateFlow<Set<String>>(emptySet())
+    val expandedBranchParentIds: StateFlow<Set<String>> = _expandedBranchParentIds.asStateFlow()
+
+    private val _searchCollapsedBranchParentIds = MutableStateFlow<Set<String>>(emptySet())
+    val searchCollapsedBranchParentIds: StateFlow<Set<String>> = _searchCollapsedBranchParentIds.asStateFlow()
+
+    private val _manuallyCollapsedActionBranchParentIds = MutableStateFlow<Set<String>>(emptySet())
+    val manuallyCollapsedActionBranchParentIds: StateFlow<Set<String>> = _manuallyCollapsedActionBranchParentIds.asStateFlow()
+
+    private val _selectedWorkspaceFilter = MutableStateFlow<WorkspaceFilter?>(null)
+    val selectedWorkspaceFilter: StateFlow<WorkspaceFilter?> = _selectedWorkspaceFilter.asStateFlow()
+
+    private val _selectedStatusFilter = MutableStateFlow(StatusQuickFilter.ALL)
+    val selectedStatusFilter: StateFlow<StatusQuickFilter> = _selectedStatusFilter.asStateFlow()
+
+    private val _statusFilterCounts = MutableStateFlow(StatusFilterCounts())
+    val statusFilterCounts: StateFlow<StatusFilterCounts> = _statusFilterCounts.asStateFlow()
+
+    private val _isGroupedByWorkspace = MutableStateFlow(false)
+    val isGroupedByWorkspace: StateFlow<Boolean> = _isGroupedByWorkspace.asStateFlow()
+
+    private val _workspaceSections = MutableStateFlow<List<WorkspaceSection>>(emptyList())
+    val workspaceSections: StateFlow<List<WorkspaceSection>> = _workspaceSections.asStateFlow()
+
+    private val _allWorkspaceSections = MutableStateFlow<List<WorkspaceSection>>(emptyList())
+    val allWorkspaceSections: StateFlow<List<WorkspaceSection>> = _allWorkspaceSections.asStateFlow()
+
+    private val _collapsedFolderIds = MutableStateFlow<Set<String>>(emptySet())
+    val collapsedFolderIds: StateFlow<Set<String>> = _collapsedFolderIds.asStateFlow()
+
+    private val _expandedOverflowFolderKeys = MutableStateFlow<Set<String>>(emptySet())
+    val expandedOverflowFolderKeys: StateFlow<Set<String>> = _expandedOverflowFolderKeys.asStateFlow()
+
+    private val _syncWarningMessage = MutableStateFlow<String?>(null)
+    val syncWarningMessage: StateFlow<String?> = _syncWarningMessage.asStateFlow()
+
+    fun dismissSyncWarning() {
+        _syncWarningMessage.value = null
+    }
+
+    private val _workspaceFilterOptions = MutableStateFlow<List<WorkspaceFilterOption>>(emptyList())
+    val workspaceFilterOptions: StateFlow<List<WorkspaceFilterOption>> = _workspaceFilterOptions.asStateFlow()
+
+    private val _totalVisibleCount = MutableStateFlow(0)
+    val totalVisibleCount: StateFlow<Int> = _totalVisibleCount.asStateFlow()
+
+    private val _archivedCount = MutableStateFlow(0)
+    val archivedCount: StateFlow<Int> = _archivedCount.asStateFlow()
+
+    private val _workspaceTotalCount = MutableStateFlow(0)
+    val workspaceTotalCount: StateFlow<Int> = _workspaceTotalCount.asStateFlow()
+
+    private val _hiddenPendingApprovalCount = MutableStateFlow(0)
+    val hiddenPendingApprovalCount: StateFlow<Int> = _hiddenPendingApprovalCount.asStateFlow()
+
+    /** 会话「内容」命中（language_server SearchConversations），与按标题过滤并行存在。 */
+    private val _contentResults = MutableStateFlow<List<ConversationSearchResult>>(emptyList())
+    val contentResults: StateFlow<List<ConversationSearchResult>> = _contentResults.asStateFlow()
+
+    private val _isSearchingContent = MutableStateFlow(false)
+    val isSearchingContent: StateFlow<Boolean> = _isSearchingContent.asStateFlow()
+
+    private var contentSearchJob: kotlinx.coroutines.Job? = null
+
+    private val _quotaData = MutableStateFlow<CockpitQuotaResponse?>(null)
+    val quotaData: StateFlow<CockpitQuotaResponse?> = _quotaData.asStateFlow()
+
+    private val _isRefreshingQuota = MutableStateFlow(false)
+    val isRefreshingQuota: StateFlow<Boolean> = _isRefreshingQuota.asStateFlow()
+
+    private val _tokenHistory = MutableStateFlow<TokenHistoryResponse?>(null)
+    val tokenHistory: StateFlow<TokenHistoryResponse?> = _tokenHistory.asStateFlow()
+
+    private val _isLoadingTokenHistory = MutableStateFlow(false)
+    val isLoadingTokenHistory: StateFlow<Boolean> = _isLoadingTokenHistory.asStateFlow()
+
+    private var lastTokenHistoryFetchAtMs: Long = 0L
+    private var lastTokenHistorySessionKey: String? = null
+    private var lastModelCatalogFetchAtMs: Long = 0L
+    private var lastModelCatalogBaseUrl: String? = null
+    @Volatile private var isLoadingModelCatalog: Boolean = false
+    @Volatile private var modelPrefsMutationGen: Long = 0L
+    private var modelPrefsSyncJob: kotlinx.coroutines.Job? = null
+    private var lastObservedAccountEmail: String? = null
+
+    private val _projects = MutableStateFlow<List<ProjectItem>>(loadInitialProjects())
+    val projects: StateFlow<List<ProjectItem>> = _projects.asStateFlow()
+
+    private val _isLoadingProjects = MutableStateFlow(false)
+    val isLoadingProjects: StateFlow<Boolean> = _isLoadingProjects.asStateFlow()
+
+    private val _projectsError = MutableStateFlow<String?>(null)
+    val projectsError: StateFlow<String?> = _projectsError.asStateFlow()
+
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _globalBackgroundTasks = MutableStateFlow<List<GlobalBackgroundTaskItem>>(emptyList())
+    val globalBackgroundTasks: StateFlow<List<GlobalBackgroundTaskItem>> = _globalBackgroundTasks.asStateFlow()
+
+    fun updateGlobalBackgroundTasks(tasks: List<GlobalBackgroundTaskItem>) {
+        _globalBackgroundTasks.value = tasks
+    }
+
+    private val deletedCascadeIds = mutableSetOf<String>()
+    private var rawConversations = emptyList<ConversationItem>()
+    private var pollJob: kotlinx.coroutines.Job? = null
+    private var eventsJob: kotlinx.coroutines.Job? = null
+    private var summariesDeltaJob: kotlinx.coroutines.Job? = null
+    private var accountSwitchJob: kotlinx.coroutines.Job? = null
+    private var quotaChangedJob: kotlinx.coroutines.Job? = null
+    private var draftEventsJob: kotlinx.coroutines.Job? = null
+    private var draftConnectJob: kotlinx.coroutines.Job? = null
+    private var uiPrefsEventsJob: kotlinx.coroutines.Job? = null
+    private var orderEventsJob: kotlinx.coroutines.Job? = null
+    private var lastReorderAtMs: Long = 0L
+    private var pendingReorderJob: kotlinx.coroutines.Job? = null
+
+    @Volatile
+    private var conversationsListETag: String? = null
+
+    @Volatile
+    private var suppressOrderSyncPush = false
+
+    @Volatile
+    private var lastRemoteOrderUpdatedAtMs: Long = 0L
+
+    @Volatile
+    private var gatewayFolderOrderAnchored: Boolean = false
+
+    @Volatile
+    private var gatewayCustomConvOrder: Map<String, List<String>> = emptyMap()
+
+    @Volatile
+    private var gatewayCustomFolderOrder: List<String> = emptyList()
+
+    @Volatile
+    private var gatewayPinnedFolderIds: List<String> = emptyList()
+
+    @Volatile
+    private var gatewayPinnedConvOrder: List<String> = emptyList()
+
+    @Volatile
+    private var isLazyRefreshingQuota = false
+
+    /** Gateway push hints for list changes; polling below is the fallback and a slow safety net. */
+    private val eventsClient = ConversationEventsClient(
+        prefs = prefs,
+        baseUrlProvider = { apiClient.currentBaseUrl },
+        onRelayUnavailable = {
+            if (prefs.isPaired()) {
+                viewModelScope.launch {
+                    connectionManager?.probeEndpoints(prefs)
+                }
+            }
+        }
+    )
+    /** Heartbeat facts backing the connection dot in the home quota bar. */
+    val linkSnapshot: kotlinx.coroutines.flow.StateFlow<com.antigravity.mobile.data.service.LinkSnapshot> = eventsClient.snapshot
+    fun reconnectEvents() = eventsClient.reconnect()
+    fun reconnectEventsIfStale() = eventsClient.reconnectIfStale()
+
+    @Volatile private var lastNotifiedRouteUrl: String? = null
+    private val routeChangeListener: (String) -> Unit = { newUrl ->
+        if (prefs.isPaired() && !ConnectionManager.isSameEndpoint(lastNotifiedRouteUrl, newUrl)) {
+            lastNotifiedRouteUrl = newUrl
+            conversationsListETag = null
+            Log.d("ConvListVM", "Route changed to $newUrl; reconnecting events and refreshing list/quota")
+            eventsClient.reconnect()
+            loadConversations(force = true)
+            draftSyncManager?.pullAllOrIncremental()
+            loadQuotas()
+            refreshModelCatalogIfNeeded(force = false)
+        }
+    }
+
+    init {
+        draftSyncManager?.let { mgr ->
+            viewModelScope.launch {
+                mgr.draftListChanges.collect {
+                    reloadFromCacheAsync()
+                }
+            }
+        }
+        viewModelScope.launch {
+            _quotaData.collect { resp ->
+                com.antigravity.mobile.data.service.ModelPickerQuotaCache.account.value = resp?.currentAccount
+                val email = resp?.currentAccount?.email?.trim()?.lowercase().orEmpty()
+                if (email.isNotEmpty()) {
+                    val prev = lastObservedAccountEmail
+                    lastObservedAccountEmail = email
+                    if (prev != null && prev != email) {
+                        loadModelCatalog(force = true)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            var initialized = false
+            prefs.conversationSortOrderFlow.collect { newOrder ->
+                if (initialized) {
+                    reapplyCurrentSortOrder()
+                    if (prefs.isPaired() && !suppressOrderSyncPush) {
+                        val gatewayMode = if (newOrder == PreferencesManager.SORT_ORDER_CREATED) "creation" else "activity"
+                        viewModelScope.launch {
+                            apiClient.updateConversationOrder(orderMode = gatewayMode)
+                        }
+                    }
+                } else {
+                    initialized = true
+                }
+            }
+        }
+        viewModelScope.launch {
+            var initialized = false
+            prefs.groupConversationsByWorkspaceFlow.collect {
+                if (initialized) {
+                    applyFilter()
+                } else {
+                    initialized = true
+                }
+            }
+        }
+        viewModelScope.launch {
+            var initialized = false
+            prefs.showHomeStatusFilterBarFlow.collect { enabled ->
+                if (initialized) {
+                    if (!enabled && _selectedStatusFilter.value != StatusQuickFilter.ALL) {
+                        _selectedStatusFilter.value = StatusQuickFilter.ALL
+                    }
+                    applyFilter()
+                } else {
+                    initialized = true
+                }
+            }
+        }
+        rawConversations = loadInitialConversations()
+        connectionManager?.addOnRouteChangedListener(routeChangeListener)
+        if (prefs.isPaired()) {
+            loadConversations()
+            draftSyncManager?.pullAllOrIncremental()
+            syncConversationOrderFromGateway()
+            loadQuotas()
+            loadProjects()
+            refreshModelCatalogIfNeeded(force = false)
+            prewarmMcpAndSkillsCache()
+        } else {
+            _uiState.value = ConversationListUiState.Success(emptyList())
+        }
+    }
+
+    fun syncConversationOrderFromGateway() {
+        if (!prefs.isPaired() || prefs.isDemoMode || com.antigravity.mobile.data.service.DemoGateway.isEnabled) return
+        val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+        viewModelScope.launch {
+            prefs.syncUIPreferencesFromGateway()
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+            apiClient.fetchConversationOrder().onSuccess { remote ->
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@onSuccess
+                if (remote.updatedAtMs == 0L) {
+                    val hasLocalCustomOrder =
+                        prefs.conversationSortOrder == PreferencesManager.SORT_ORDER_CREATED ||
+                            gatewayFolderOrderAnchored ||
+                            gatewayPinnedFolderIds.isNotEmpty() ||
+                            gatewayCustomFolderOrder.isNotEmpty() ||
+                            gatewayPinnedConvOrder.isNotEmpty() ||
+                            gatewayCustomConvOrder.any { it.key != "__flat__" && it.value.isNotEmpty() }
+                    if (hasLocalCustomOrder) {
+                        val gatewayMode = if (prefs.conversationSortOrder == PreferencesManager.SORT_ORDER_CREATED) "creation" else "activity"
+                        apiClient.updateConversationOrder(
+                            orderMode = gatewayMode,
+                            folderOrderAnchored = gatewayFolderOrderAnchored,
+                            customConversationOrder = gatewayCustomConvOrder.filterKeys { it != "__flat__" }.takeIf { it.isNotEmpty() },
+                            customFolderOrder = gatewayCustomFolderOrder.takeIf { it.isNotEmpty() },
+                            pinnedFolderIds = gatewayPinnedFolderIds.takeIf { it.isNotEmpty() },
+                            pinnedConversationOrder = gatewayPinnedConvOrder.takeIf { it.isNotEmpty() },
+                            ifUnsetOnly = true
+                        ).onSuccess { seeded ->
+                            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@onSuccess
+                            if (seeded.updatedAtMs > lastRemoteOrderUpdatedAtMs) {
+                                lastRemoteOrderUpdatedAtMs = seeded.updatedAtMs
+                            }
+                            // Reconcile against returned server snapshot so losing a first-seed race converges immediately.
+                            applyRemoteConversationOrder(seeded)
+                        }
+                    }
+                    return@onSuccess
+                }
+                if (remote.updatedAtMs <= lastRemoteOrderUpdatedAtMs) return@onSuccess
+                lastRemoteOrderUpdatedAtMs = remote.updatedAtMs
+                applyRemoteConversationOrder(remote)
+            }
+        }
+    }
+
+    private fun applyRemoteConversationOrder(remote: com.antigravity.mobile.data.model.ConversationOrderPrefs) {
+        gatewayFolderOrderAnchored = remote.folderOrderAnchored
+        gatewayCustomConvOrder = remote.customConversationOrder
+        gatewayCustomFolderOrder = remote.customFolderOrder
+        gatewayPinnedFolderIds = remote.pinnedFolderIds
+        gatewayPinnedConvOrder = remote.pinnedConversationOrder
+        val mappedOrder = if (remote.orderMode == "creation") {
+            PreferencesManager.SORT_ORDER_CREATED
+        } else {
+            PreferencesManager.SORT_ORDER_RECENT
+        }
+        if (prefs.conversationSortOrder != mappedOrder) {
+            suppressOrderSyncPush = true
+            prefs.conversationSortOrder = mappedOrder
+            suppressOrderSyncPush = false
+        }
+        reapplyCurrentSortOrder()
+    }
+
+    fun moveConversationInManualOrder(folderKey: String, conversationId: String, delta: Int) {
+        val currentMap = gatewayCustomConvOrder.toMutableMap()
+        val key = folderKey.ifBlank { "__flat__" }
+        val baseIds = currentMap[key]?.toMutableList()
+            ?: rawConversations.filter { !it.isSideQuestion }.map { it.id }.toMutableList()
+        val idx = baseIds.indexOf(conversationId)
+        if (idx < 0) return
+        val target = (idx + delta).coerceIn(0, baseIds.lastIndex)
+        if (target == idx) return
+        val item = baseIds.removeAt(idx)
+        baseIds.add(target, item)
+        currentMap[key] = baseIds
+        gatewayCustomConvOrder = currentMap
+        reapplyCurrentSortOrder()
+        if (prefs.isPaired()) {
+            viewModelScope.launch {
+                apiClient.updateConversationOrder(customConversationOrder = currentMap)
+            }
+        }
+    }
+
+    // region Workbench Mode (G2 / G3) — Status filter, workspace folders, overflow cap & reorder
+
+    fun selectStatusFilter(filter: StatusQuickFilter) {
+        if (_selectedStatusFilter.value == filter) return
+        _selectedStatusFilter.value = filter
+        applyFilter()
+    }
+
+    fun clearStatusFilter() {
+        selectStatusFilter(StatusQuickFilter.ALL)
+    }
+
+    fun isFolderCollapsed(folderId: String): Boolean = _collapsedFolderIds.value.contains(folderId)
+
+    fun toggleFolderCollapse(folderId: String) {
+        val cur = _collapsedFolderIds.value
+        _collapsedFolderIds.value = if (folderId in cur) cur - folderId else cur + folderId
+        applyFilter()
+    }
+
+    fun expandFolderIfCollapsed(folderId: String) {
+        if (_collapsedFolderIds.value.contains(folderId)) {
+            _collapsedFolderIds.value = _collapsedFolderIds.value - folderId
+            applyFilter()
+        }
+    }
+
+    fun areAllFoldersCollapsed(sections: List<WorkspaceSection>): Boolean {
+        if (sections.isEmpty()) return false
+        return sections.all { it.isCollapsed }
+    }
+
+    fun toggleAllFoldersCollapse(sections: List<WorkspaceSection>) {
+        if (sections.isEmpty()) return
+        val allCollapsed = areAllFoldersCollapsed(sections)
+        val ids = sections.mapTo(HashSet(sections.size)) { it.folderId }
+        _collapsedFolderIds.value = if (allCollapsed) {
+            _collapsedFolderIds.value - ids
+        } else {
+            _collapsedFolderIds.value + ids
+        }
+        applyFilter()
+    }
+
+    fun toggleFolderOverflow(
+        folderId: String,
+        isArchivedScope: Boolean = _selectedWorkspaceFilter.value == WorkspaceFilter.Archived
+    ) {
+        val key = WorkbenchGroupingEngine.overflowFolderKey(folderId, isArchivedScope)
+        val cur = _expandedOverflowFolderKeys.value
+        _expandedOverflowFolderKeys.value = if (key in cur) cur - key else cur + key
+        applyFilter()
+    }
+
+    fun togglePinFolder(folderId: String) {
+        val current = gatewayPinnedFolderIds
+        val updated = if (folderId in current) {
+            current.filter { it != folderId }
+        } else {
+            listOf(folderId) + current
+        }
+        gatewayPinnedFolderIds = updated
+        applyFilter()
+        if (prefs.isPaired()) {
+            viewModelScope.launch {
+                apiClient.updateConversationOrder(pinnedFolderIds = updated)
+            }
+        }
+    }
+
+    val hasCustomFolderOrder: Boolean
+        get() = gatewayCustomFolderOrder.isNotEmpty()
+
+    fun canMoveFolder(folderId: String, down: Boolean, sections: List<WorkspaceSection>): Boolean {
+        val target = sections.firstOrNull { it.folderId == folderId } ?: return false
+        val peers = sections.filter { it.isPinned == target.isPinned }
+        val idx = peers.indexOfFirst { it.folderId == folderId }
+        if (idx < 0) return false
+        return (idx + if (down) 1 else -1) in peers.indices
+    }
+
+    fun moveFolder(folderId: String, down: Boolean, sections: List<WorkspaceSection>) {
+        val target = sections.firstOrNull { it.folderId == folderId } ?: return
+        val peers = sections.filter { it.isPinned == target.isPinned }.map { it.folderId }
+        val from = peers.indexOf(folderId)
+        val neighbor = from + if (down) 1 else -1
+        if (from < 0 || neighbor !in peers.indices) return
+        val reordered = peers.toMutableList()
+        val moved = reordered.removeAt(from)
+        reordered.add(neighbor, moved)
+        if (reordered == peers) return
+        gatewayCustomFolderOrder = WorkbenchGroupingEngine.merging(reordered, gatewayCustomFolderOrder)
+        gatewayFolderOrderAnchored = true
+        applyFilter()
+        if (prefs.isPaired()) {
+            val orderToPush = gatewayCustomFolderOrder
+            viewModelScope.launch {
+                apiClient.updateConversationOrder(
+                    folderOrderAnchored = true,
+                    customFolderOrder = orderToPush
+                )
+            }
+        }
+    }
+
+    fun moveFolderRelative(
+        sourceFolderId: String,
+        targetFolderId: String,
+        after: Boolean,
+        sections: List<WorkspaceSection>
+    ): Boolean {
+        if (sourceFolderId == targetFolderId) return false
+        val source = sections.firstOrNull { it.folderId == sourceFolderId } ?: return false
+        val target = sections.firstOrNull { it.folderId == targetFolderId } ?: return false
+        if (source.isPinned != target.isPinned) return false
+        val peers = sections.filter { it.isPinned == target.isPinned }.map { it.folderId }
+        val from = peers.indexOf(sourceFolderId)
+        val anchor = peers.indexOf(targetFolderId)
+        if (from < 0 || anchor < 0) return false
+        val reordered = moveListItem(peers, from, anchor + if (after) 1 else 0)
+        if (reordered == peers) return false
+        gatewayCustomFolderOrder = WorkbenchGroupingEngine.merging(reordered, gatewayCustomFolderOrder)
+        gatewayFolderOrderAnchored = true
+        applyFilter()
+        if (prefs.isPaired()) {
+            val orderToPush = gatewayCustomFolderOrder
+            viewModelScope.launch {
+                apiClient.updateConversationOrder(
+                    folderOrderAnchored = true,
+                    customFolderOrder = orderToPush
+                )
+            }
+        }
+        return true
+    }
+
+    fun resetCustomFolderOrder() {
+        val earliestByFolder = HashMap<String, Long>()
+        val titleByFolder = HashMap<String, String>()
+        for (item in rawConversations) {
+            if (item.isSubagent || item.isSideQuestion || item.isArchived) continue
+            val fid = item.manualFolderId
+            if (fid == ConversationItem.MANUAL_CHAT_FOLDER_ID || item.isPureChat) continue
+            val created = item.createdAtEpochMs
+            val prev = earliestByFolder[fid]
+            if (prev == null) {
+                earliestByFolder[fid] = created
+                titleByFolder[fid] = item.workspaceName
+            } else if (created > 0L && (prev <= 0L || created < prev)) {
+                earliestByFolder[fid] = created
+            }
+        }
+        gatewayCustomFolderOrder = earliestByFolder.keys.sortedWith { a, b ->
+            val ta = earliestByFolder[a] ?: 0L
+            val tb = earliestByFolder[b] ?: 0L
+            if (ta != tb) return@sortedWith tb.compareTo(ta)
+            val cmp = (titleByFolder[a] ?: "").compareTo(titleByFolder[b] ?: "", ignoreCase = true)
+            if (cmp != 0) cmp else a.compareTo(b)
+        }
+        gatewayFolderOrderAnchored = true
+        applyFilter()
+        if (prefs.isPaired()) {
+            val orderToPush = gatewayCustomFolderOrder
+            viewModelScope.launch {
+                apiClient.updateConversationOrder(
+                    folderOrderAnchored = true,
+                    customFolderOrder = orderToPush
+                )
+            }
+        }
+    }
+
+    private fun anchorAndRegisterVisibleFolders(items: List<ConversationItem>) {
+        if (items.isEmpty()) return
+        val earliestByFolder = HashMap<String, Long>()
+        val seenOrder = ArrayList<String>()
+        for (item in items) {
+            if (item.isSubagent || item.isSideQuestion || item.isArchived) continue
+            val fid = item.manualFolderId
+            if (fid == ConversationItem.MANUAL_CHAT_FOLDER_ID || item.isPureChat) continue
+            val created = item.createdAtEpochMs
+            val prev = earliestByFolder[fid]
+            if (prev == null) {
+                earliestByFolder[fid] = created
+                seenOrder.add(fid)
+            } else if (created > 0L && (prev <= 0L || created < prev)) {
+                earliestByFolder[fid] = created
+            }
+        }
+        if (seenOrder.isEmpty()) return
+        val savedSet = gatewayCustomFolderOrder.toHashSet()
+        val missing = seenOrder
+            .filter { !savedSet.contains(it) }
+            .sortedByDescending { earliestByFolder[it] ?: 0L }
+        if (!gatewayFolderOrderAnchored) {
+            gatewayCustomFolderOrder = gatewayCustomFolderOrder + missing
+            gatewayFolderOrderAnchored = true
+        } else if (missing.isNotEmpty()) {
+            gatewayCustomFolderOrder = missing + gatewayCustomFolderOrder
+        }
+    }
+
+    private fun reorderablePeersOf(item: ConversationItem): List<ConversationItem> {
+        val visible = (uiState.value as? ConversationListUiState.Success)?.conversations.orEmpty()
+        return groupConversationsWithBranches(visible)
+            .map { it.root }
+            .filter { !it.isDraft && it.manualFolderId == item.manualFolderId && it.isPinned == item.isPinned }
+    }
+
+    fun canMoveConversationInFolder(item: ConversationItem, down: Boolean): Boolean {
+        if (item.isDraft || item.isSideQuestion || item.isArchived) return false
+        if (_selectedStatusFilter.value != StatusQuickFilter.ALL || _searchQuery.value.isNotBlank()) return false
+        if (_selectedWorkspaceFilter.value == WorkspaceFilter.Archived || _selectedWorkspaceFilter.value == WorkspaceFilter.Starred) return false
+        val peers = reorderablePeersOf(item)
+        val idx = peers.indexOfFirst { it.id == item.id }
+        if (idx < 0) return false
+        return (idx + if (down) 1 else -1) in peers.indices
+    }
+
+    fun moveConversationInFolder(item: ConversationItem, down: Boolean): Boolean {
+        val peers = reorderablePeersOf(item)
+        val idx = peers.indexOfFirst { it.id == item.id }
+        val neighborIdx = idx + if (down) 1 else -1
+        if (idx < 0 || neighborIdx !in peers.indices) return false
+        return moveConversationRelative(item.id, peers[neighborIdx].id, after = down)
+    }
+
+    fun moveConversationRelative(sourceId: String, targetId: String, after: Boolean): Boolean {
+        if (sourceId == targetId) return false
+        val visible = (uiState.value as? ConversationListUiState.Success)?.conversations.orEmpty()
+        val target = visible.firstOrNull { it.id == targetId } ?: return false
+        if (target.isDraft || target.isSideQuestion) return false
+        val original = reorderablePeersOf(target).map { it.id }
+        val from = original.indexOf(sourceId)
+        val anchor = original.indexOf(targetId)
+        if (from < 0 || anchor < 0) return false
+        val reordered = moveListItem(original, from, anchor + if (after) 1 else 0)
+        if (reordered == original) return false
+
+        if (target.isPinned) {
+            val nextPinned = WorkbenchGroupingEngine.merging(reordered, gatewayPinnedConvOrder)
+            gatewayPinnedConvOrder = nextPinned
+            reapplyCurrentSortOrder()
+            if (prefs.isPaired()) {
+                viewModelScope.launch {
+                    apiClient.updateConversationOrder(pinnedConversationOrder = nextPinned)
+                }
+            }
+        } else {
+            val folderKey = target.manualFolderId
+            val nextMap = gatewayCustomConvOrder.toMutableMap()
+            val savedForFolder = WorkbenchGroupingEngine.savedOrder(target, nextMap)
+            nextMap[folderKey] = WorkbenchGroupingEngine.merging(reordered, savedForFolder)
+            gatewayCustomConvOrder = nextMap
+            if (prefs.conversationSortOrder != PreferencesManager.SORT_ORDER_CREATED) {
+                suppressOrderSyncPush = true
+                prefs.conversationSortOrder = PreferencesManager.SORT_ORDER_CREATED
+                suppressOrderSyncPush = false
+            }
+            reapplyCurrentSortOrder()
+            if (prefs.isPaired()) {
+                viewModelScope.launch {
+                    apiClient.updateConversationOrder(
+                        orderMode = "creation",
+                        customConversationOrder = nextMap
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    fun resetManualOrderForFolder(folderId: String) {
+        val next = WorkbenchGroupingEngine.removingOrder(folderId, rawConversations, gatewayCustomConvOrder)
+            .filterKeys { it != "__flat__" }
+        gatewayCustomConvOrder = next
+        reapplyCurrentSortOrder()
+        if (prefs.isPaired()) {
+            viewModelScope.launch {
+                apiClient.updateConversationOrder(customConversationOrder = next)
+            }
+        }
+    }
+
+    fun resolveProjectForSection(section: WorkspaceSection): ProjectItem {
+        if (section.isPureChat) return ProjectItem.PURE_CHAT
+        val byProjectId = section.projectId?.takeIf { it.isNotBlank() }?.let { pid ->
+            _projects.value.firstOrNull { !it.isPureChat && it.rawId == pid }
+        }
+        if (byProjectId != null) return byProjectId
+        val byUri = section.workspaceUri?.takeIf { it.isNotBlank() }?.let { uri ->
+            _projects.value.firstOrNull { !it.isPureChat && it.uri == uri }
+        }
+        if (byUri != null) return byUri
+        val byName = _projects.value.firstOrNull {
+            !it.isPureChat && (it.name == section.workspaceName || it.displayName == section.displayName)
+        }
+        if (byName != null) return byName
+        val fromDraft = section.groups
+            .asSequence()
+            .mapNotNull { it.root.draftProject }
+            .firstOrNull { !it.isPureChat }
+        if (fromDraft != null) return fromDraft
+        return ProjectItem(
+            rawId = section.projectId,
+            name = section.workspaceName,
+            uri = section.workspaceUri.orEmpty(),
+            path = section.workspaceUri?.removePrefix("file://").orEmpty(),
+            isWorkspace = true
+        )
+    }
+
+    private fun moveListItem(source: List<String>, fromIndex: Int, rawDestIndex: Int): List<String> {
+        val list = source.toMutableList()
+        val item = list.removeAt(fromIndex)
+        val insertIndex = (if (fromIndex < rawDestIndex) rawDestIndex - 1 else rawDestIndex)
+            .coerceIn(0, list.size)
+        list.add(insertIndex, item)
+        return list
+    }
+
+    // endregion
+
+    private suspend fun probeAndDetectRouteChange(failedBaseUrl: String?): Boolean {
+        val cm = connectionManager ?: return false
+        val elected = cm.probeEndpoints(prefs) ?: return false
+        return !ConnectionManager.isSameEndpoint(elected, failedBaseUrl)
+    }
+
+    fun reapplyCurrentSortOrder() {
+        if (rawConversations.isEmpty()) return
+        rawConversations = sortConversations(rawConversations)
+        markReorderedNow()
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+    }
+
+    private fun sortConversations(
+        items: List<ConversationItem>,
+        sortOrder: String = prefs.conversationSortOrder
+    ): List<ConversationItem> {
+        val pinnedRankMap = gatewayPinnedConvOrder.withIndex().associate { (i, id) -> id to i }
+        val comparator = if (sortOrder == PreferencesManager.SORT_ORDER_CREATED) {
+            compareByDescending<ConversationItem> { it.isPinned }
+                .thenBy { if (it.isPinned) (pinnedRankMap[it.id] ?: -1) else 0 }
+                .thenByDescending { it.isDraft }
+                .thenByDescending { it.createdAtEpochMs }
+                .thenByDescending { it.lastModifiedEpochMs }
+                .thenBy { it.id }
+        } else {
+            compareByDescending<ConversationItem> { it.isPinned }
+                .thenBy { if (it.isPinned) (pinnedRankMap[it.id] ?: -1) else 0 }
+                .thenByDescending { it.status == ConversationStatus.ACTION }
+                .thenByDescending { it.status == ConversationStatus.RUNNING }
+                .thenByDescending { it.lastModifiedEpochMs }
+                .thenBy { it.id }
+        }
+        val flat = items.sortedWith(comparator)
+        val ordered = if (sortOrder == PreferencesManager.SORT_ORDER_CREATED && gatewayCustomConvOrder.isNotEmpty()) {
+            WorkbenchGroupingEngine.applyingManualConversationOrder(gatewayCustomConvOrder, flat)
+        } else {
+            flat
+        }
+        return arrangeBranchTree(ordered)
+    }
+
+    /** 将旁路快问分支稳定挂载到父会话正下方，若父会话不在当前筛选集合内仍作为独立行保留。 */
+    private fun arrangeBranchTree(items: List<ConversationItem>): List<ConversationItem> {
+        if (items.size <= 1) return items
+        val allIds = items.mapTo(HashSet(items.size)) { it.id }
+        val childrenByParent = LinkedHashMap<String, MutableList<ConversationItem>>()
+        val roots = ArrayList<ConversationItem>(items.size)
+        for (item in items) {
+            val parentId = item.branchParentId?.trim().orEmpty()
+            if (item.isSideQuestion && parentId.isNotEmpty() && parentId != item.id && allIds.contains(parentId)) {
+                childrenByParent.getOrPut(parentId) { mutableListOf() }.add(item)
+            } else {
+                roots.add(item)
+            }
+        }
+        if (childrenByParent.isEmpty()) return items
+        val result = ArrayList<ConversationItem>(items.size)
+        val emitted = HashSet<String>(items.size)
+        fun appendWithChildren(node: ConversationItem) {
+            if (!emitted.add(node.id)) return
+            result.add(node)
+            childrenByParent[node.id]?.forEach { appendWithChildren(it) }
+        }
+        roots.forEach { appendWithChildren(it) }
+        if (result.size < items.size) {
+            items.forEach { if (emitted.add(it.id)) result.add(it) }
+        }
+        return result
+    }
+
+    private fun markReorderedNow() {
+        lastReorderAtMs = android.os.SystemClock.elapsedRealtime()
+        pendingReorderJob?.cancel()
+        pendingReorderJob = null
+    }
+
+    private fun applyReorderBuffer(
+        sorted: List<ConversationItem>,
+        forceReorder: Boolean
+    ): List<ConversationItem> {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val isCreatedSort = prefs.conversationSortOrder == PreferencesManager.SORT_ORDER_CREATED
+        val prevActionIds = rawConversations.filter { it.status == ConversationStatus.ACTION }.mapTo(HashSet()) { it.id }
+        val hasNewPendingAction = sorted.any { it.status == ConversationStatus.ACTION && !prevActionIds.contains(it.id) }
+        val prevRunningIds = if (isCreatedSort) emptySet() else rawConversations.filter { it.status == ConversationStatus.RUNNING }.mapTo(HashSet()) { it.id }
+        val hasNewRunning = !isCreatedSort && sorted.any { it.status == ConversationStatus.RUNNING && !prevRunningIds.contains(it.id) }
+        if (forceReorder || hasNewPendingAction || hasNewRunning || rawConversations.isEmpty() || lastReorderAtMs == 0L || (now - lastReorderAtMs) >= REORDER_COOLDOWN_MS) {
+            markReorderedNow()
+            return sorted
+        }
+
+        val newById = sorted.associateBy { it.id }
+        val prevIds = rawConversations.map { it.id }
+        val prevIdSet = prevIds.toHashSet()
+        val preserved = prevIds.mapNotNull { newById[it] }
+        val added = sorted.filter { !prevIdSet.contains(it.id) }
+
+        val buffered = if (isCreatedSort) {
+            (added.filter { it.status == ConversationStatus.ACTION } + preserved.filter { it.status == ConversationStatus.ACTION }) +
+                (added.filter { it.status != ConversationStatus.ACTION && it.isPinned } + preserved.filter { it.status != ConversationStatus.ACTION && it.isPinned }) +
+                (added.filter { it.status != ConversationStatus.ACTION && !it.isPinned } + preserved.filter { it.status != ConversationStatus.ACTION && !it.isPinned })
+        } else {
+            (added.filter { it.status == ConversationStatus.ACTION } + preserved.filter { it.status == ConversationStatus.ACTION }) +
+                (added.filter { it.status != ConversationStatus.ACTION && it.isPinned } + preserved.filter { it.status != ConversationStatus.ACTION && it.isPinned }) +
+                (added.filter { it.status != ConversationStatus.ACTION && !it.isPinned && it.status == ConversationStatus.RUNNING } + preserved.filter { it.status != ConversationStatus.ACTION && !it.isPinned && it.status == ConversationStatus.RUNNING }) +
+                (added.filter { it.status != ConversationStatus.ACTION && !it.isPinned && it.status != ConversationStatus.RUNNING } + preserved.filter { it.status != ConversationStatus.ACTION && !it.isPinned && it.status != ConversationStatus.RUNNING })
+        }
+
+        val orderChanged = buffered.size == sorted.size &&
+            buffered.indices.any { buffered[it].id != sorted[it].id }
+        if (orderChanged) {
+            if (pendingReorderJob?.isActive != true) {
+                val remainingMs = (REORDER_COOLDOWN_MS - (now - lastReorderAtMs)).coerceAtLeast(50L)
+                pendingReorderJob = viewModelScope.launch {
+                    kotlinx.coroutines.delay(remainingMs)
+                    flushPendingReorder()
+                }
+            }
+        } else {
+            pendingReorderJob?.cancel()
+            pendingReorderJob = null
+        }
+        return buffered
+    }
+
+    private fun flushPendingReorder() {
+        pendingReorderJob = null
+        if (rawConversations.isEmpty()) return
+        val sorted = sortConversations(rawConversations)
+        lastReorderAtMs = android.os.SystemClock.elapsedRealtime()
+        val orderChanged = sorted.size != rawConversations.size ||
+            sorted.indices.any { sorted[it].id != rawConversations[it].id }
+        if (orderChanged) {
+            rawConversations = sorted
+            persistConversationsToCache(rawConversations)
+            applyFilter()
+        }
+    }
+
+    private var reloadCacheJob: kotlinx.coroutines.Job? = null
+
+    fun reloadFromCache() {
+        prefs.purgeExpiredTombstones()
+        val drafts = prefs.loadLocalDraftConversations()
+        val hasInMemoryServerItems = rawConversations.any { !it.isDraft }
+        val serverNonDrafts = if (hasInMemoryServerItems) {
+            rawConversations.filter { !it.isDraft && !deletedCascadeIds.contains(it.id) && !prefs.isDeletedConversation(it.id) }
+        } else {
+            val cached = prefs.cachedConversationsJson
+            if (!cached.isNullOrBlank()) {
+                try {
+                    val list = apiClient.json.decodeFromString<List<ConversationItem>>(cached)
+                    list.filter { !it.isDraft && !it.isSubagent && !deletedCascadeIds.contains(it.id) && !prefs.isDeletedConversation(it.id) }
+                } catch (e: Exception) {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+        }
+        val all = drafts + serverNonDrafts
+        if (all.isNotEmpty() || rawConversations.any { it.isDraft }) {
+            rawConversations = sortConversations(all)
+            markReorderedNow()
+            applyFilter()
+            cacheManager?.prewarmSessions(rawConversations.take(15).map { it.id })
+            liveActivityManager?.syncWithConversations(rawConversations)
+        }
+    }
+
+    /**
+     * Offloads draft disk checks and fallback JSON cache decoding to Dispatchers.IO so
+     * pressing Back from ChatScreen never stalls the UI thread during popExitTransition.
+     */
+    fun reloadFromCacheAsync() {
+        reloadCacheJob?.cancel()
+        val needsDiskServerFallback = !rawConversations.any { !it.isDraft }
+        reloadCacheJob = viewModelScope.launch {
+            val (drafts, decodedFallback) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                prefs.purgeExpiredTombstones()
+                val loadedDrafts = prefs.loadLocalDraftConversations()
+                val fallbackItems = if (needsDiskServerFallback) {
+                    val cached = prefs.cachedConversationsJson
+                    if (!cached.isNullOrBlank()) {
+                        try {
+                            apiClient.json.decodeFromString<List<ConversationItem>>(cached)
+                                .filter { !it.isDraft && !it.isSubagent && !prefs.isDeletedConversation(it.id) }
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    } else {
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
+                loadedDrafts to fallbackItems
+            }
+            val serverNonDrafts = if (rawConversations.any { !it.isDraft }) {
+                rawConversations.filter { !it.isDraft && !deletedCascadeIds.contains(it.id) && !prefs.isDeletedConversation(it.id) }
+            } else {
+                decodedFallback.filter { !deletedCascadeIds.contains(it.id) }
+            }
+            val all = drafts + serverNonDrafts
+            if (all.isNotEmpty() || rawConversations.any { it.isDraft }) {
+                rawConversations = sortConversations(all)
+                markReorderedNow()
+                applyFilter()
+                cacheManager?.prewarmSessions(rawConversations.take(15).map { it.id })
+                liveActivityManager?.syncWithConversations(rawConversations)
+            }
+        }
+    }
+
+    fun onDemoModeEntered() {
+        loadConversations()
+        loadQuotas()
+        loadProjects()
+        refreshModelCatalogIfNeeded(force = true)
+        prewarmMcpAndSkillsCache()
+        startAutoRefresh()
+    }
+
+    fun startAutoRefresh() {
+        if (!prefs.isPaired()) return
+        if (pollJob?.isActive == true) return
+        eventsClient.start()
+        eventsJob = viewModelScope.launch {
+            eventsClient.changes.collect { refreshConversationsFromServer() }
+        }
+        summariesDeltaJob = viewModelScope.launch {
+            eventsClient.summariesDeltas.collect { delta ->
+                applySummariesDelta(delta)
+            }
+        }
+        accountSwitchJob = viewModelScope.launch {
+            eventsClient.accountSwitches.collect {
+                conversationsListETag = null
+                loadQuotas()
+                loadModelCatalog(force = true)
+                loadConversations(force = true)
+            }
+        }
+        quotaChangedJob = viewModelScope.launch {
+            eventsClient.quotaChanges.collect {
+                loadQuotas()
+            }
+        }
+        draftEventsJob = viewModelScope.launch {
+            eventsClient.draftChanges.collect { ev ->
+                draftSyncManager?.onWSEvent(ev)
+            }
+        }
+        draftConnectJob = viewModelScope.launch {
+            eventsClient.connected.collect { isConnected ->
+                if (isConnected) {
+                    draftSyncManager?.pullAllOrIncremental()
+                }
+            }
+        }
+        uiPrefsEventsJob = viewModelScope.launch {
+            eventsClient.uiPreferencesChanges.collect {
+                prefs.syncUIPreferencesFromGateway()
+            }
+        }
+        orderEventsJob = viewModelScope.launch {
+            eventsClient.conversationOrderChanges.collect {
+                syncConversationOrderFromGateway()
+            }
+        }
+        pollJob = viewModelScope.launch {
+            while (true) {
+                if (eventsClient.connected.value) {
+                    // Pushed hints drive refreshes; poll slowly as a safety net, and drop back to
+                    // fast polling the moment the event socket is lost.
+                    kotlinx.coroutines.withTimeoutOrNull(EVENTS_SAFETY_POLL_MS) {
+                        eventsClient.connected.first { !it }
+                    }
+                } else {
+                    val hasRunning = rawConversations.any { it.status.isRunning || it.status.needsAction }
+                    kotlinx.coroutines.delay(if (hasRunning) 4000L else 10000L)
+                }
+                if (!prefs.isPaired()) break
+                refreshConversationsFromServer()
+            }
+        }
+    }
+
+    private fun handleConditionalConversationsSuccess(
+        res: ConditionalConversationsResult,
+        forceReorder: Boolean
+    ) {
+        if (res.notModified) {
+            if (res.etag != null) conversationsListETag = res.etag
+            _syncWarningMessage.value = null
+            return
+        }
+        conversationsListETag = res.etag
+        _syncWarningMessage.value = if (res.partialNodes.isNotEmpty()) {
+            "部分节点响应超时（%s），列表可能不完整".loc(res.partialNodes.joinToString(", "))
+        } else {
+            null
+        }
+        rawConversations = mergeWithLocalConversations(res.items, forceReorder = forceReorder)
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+        com.antigravity.mobile.data.service.GatewayProfileStore.sharedOrNull()?.updateActiveSummary(rawConversations)
+        cacheManager?.prewarmSessions(rawConversations.take(15).map { it.id })
+        liveActivityManager?.syncWithConversations(rawConversations)
+    }
+
+    private fun applySummariesDelta(delta: SummariesDeltaEvent) {
+        if (rawConversations.isEmpty()) {
+            viewModelScope.launch { refreshConversationsFromServer() }
+            return
+        }
+        val byId = LinkedHashMap<String, ConversationItem>(rawConversations.size + delta.upserted.size)
+        for (item in rawConversations) {
+            byId[item.id] = item
+        }
+        var mutated = false
+        for (cid in delta.removed) {
+            if (byId.remove(cid) != null) {
+                mutated = true
+            }
+        }
+        val localPinnedIds = prefs.getPinnedConversationIds()
+        for ((cid, rawObj) in delta.upserted) {
+            if (deletedCascadeIds.contains(cid) || prefs.isDeletedConversation(cid)) {
+                continue
+            }
+            val summary = runCatching {
+                apiClient.json.decodeFromJsonElement<TrajectorySummary>(rawObj)
+            }.getOrNull() ?: continue
+            if (summary.isSubagent) {
+                if (byId.remove(cid) != null) mutated = true
+                continue
+            }
+            val serverPinned = summary.annotations?.pinned == true
+            val isPinned = if (summary.isSideQuestion == true) {
+                false
+            } else {
+                if (serverPinned != localPinnedIds.contains(cid)) {
+                    prefs.setPinned(cid, serverPinned)
+                }
+                serverPinned
+            }
+            val existing = byId[cid]
+            val parsedItem = ConversationItem.fromSummary(
+                id = cid,
+                summary = summary,
+                localTitle = existing?.title,
+                localViewTime = prefs.getLastViewTime(cid),
+                isPinned = isPinned
+            )
+            if (parsedItem.isSubagent) {
+                if (byId.remove(cid) != null) mutated = true
+                continue
+            }
+            var item = parsedItem.withFallbackOrderingMetadata(existing)
+            val currentTitle = item.title.trim()
+            if (currentTitle.isEmpty() || currentTitle == "未命名会话".loc) {
+                val knownTitle = existing?.title?.trim().orEmpty()
+                if (knownTitle.isNotEmpty() && knownTitle != "未命名会话".loc && knownTitle != "会话详情".loc) {
+                    item = item.copy(title = knownTitle)
+                } else {
+                    val healed = cacheManager?.healConversationTitleIfNeeded(item)
+                    if (healed != null && healed.title != item.title) {
+                        item = healed
+                    }
+                }
+            }
+            byId[cid] = item
+            mutated = true
+        }
+        if (!mutated) return
+        conversationsListETag = delta.etag
+        val drafts = prefs.loadLocalDraftConversations()
+        val draftIds = drafts.mapTo(HashSet()) { it.id }
+        val nonDraft = byId.values.filter {
+            !it.isDraft &&
+                !draftIds.contains(it.id) &&
+                !it.isSubagent &&
+                !deletedCascadeIds.contains(it.id) &&
+                !prefs.isDeletedConversation(it.id)
+        }
+        anchorAndRegisterVisibleFolders(nonDraft)
+        val sorted = sortConversations(drafts + nonDraft)
+        rawConversations = applyReorderBuffer(sorted, forceReorder = false)
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+        com.antigravity.mobile.data.service.GatewayProfileStore.sharedOrNull()?.updateActiveSummary(rawConversations)
+        liveActivityManager?.syncWithConversations(rawConversations)
+    }
+
+    private suspend fun refreshConversationsFromServer() {
+        val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+        val attemptedBase = apiClient.currentBaseUrl
+        val etag = if (rawConversations.isEmpty()) null else conversationsListETag
+        val firstResult = apiClient.fetchConversationsConditional(ifNoneMatch = etag)
+        if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return
+        val effectiveResult = if (firstResult.isFailure && probeAndDetectRouteChange(attemptedBase)) {
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return
+            conversationsListETag = null
+            apiClient.fetchConversationsConditional(ifNoneMatch = null)
+        } else {
+            firstResult
+        }
+        if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return
+        effectiveResult.onSuccess { res ->
+            handleConditionalConversationsSuccess(res, forceReorder = false)
+        }
+        apiClient.fetchGlobalBackgroundTasks().onSuccess {
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                _globalBackgroundTasks.value = it
+            }
+        }
+        // Self-heal home quota bar if initial startup fetch failed before route migration completed.
+        if (_quotaData.value == null) {
+            apiClient.fetchCockpitQuotas().onSuccess {
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                    _quotaData.value = it
+                }
+            }
+        }
+    }
+
+    fun stopAutoRefresh() {
+        pollJob?.cancel()
+        pollJob = null
+        eventsJob?.cancel()
+        eventsJob = null
+        summariesDeltaJob?.cancel()
+        summariesDeltaJob = null
+        accountSwitchJob?.cancel()
+        accountSwitchJob = null
+        quotaChangedJob?.cancel()
+        quotaChangedJob = null
+        draftEventsJob?.cancel()
+        draftEventsJob = null
+        draftConnectJob?.cancel()
+        draftConnectJob = null
+        uiPrefsEventsJob?.cancel()
+        uiPrefsEventsJob = null
+        orderEventsJob?.cancel()
+        orderEventsJob = null
+        pendingReorderJob?.cancel()
+        pendingReorderJob = null
+        eventsClient.stop()
+    }
+
+    fun resetForGatewaySwitch() {
+        stopAutoRefresh()
+        contentSearchJob?.cancel()
+        contentSearchJob = null
+
+        deletedCascadeIds.clear()
+        rawConversations = emptyList()
+        conversationsListETag = null
+        _syncWarningMessage.value = null
+        _searchQuery.value = ""
+        _contentResults.value = emptyList()
+        _isSearchingContent.value = false
+        _expandedBranchParentIds.value = emptySet()
+        _searchCollapsedBranchParentIds.value = emptySet()
+        _manuallyCollapsedActionBranchParentIds.value = emptySet()
+        _selectedWorkspaceFilter.value = null
+        _selectedStatusFilter.value = StatusQuickFilter.ALL
+        _statusFilterCounts.value = StatusFilterCounts()
+        _isGroupedByWorkspace.value = false
+        _workspaceSections.value = emptyList()
+        _allWorkspaceSections.value = emptyList()
+        _collapsedFolderIds.value = emptySet()
+        _expandedOverflowFolderKeys.value = emptySet()
+        _workspaceFilterOptions.value = emptyList()
+        _totalVisibleCount.value = 0
+        _archivedCount.value = 0
+        _workspaceTotalCount.value = 0
+        _hiddenPendingApprovalCount.value = 0
+        _quotaData.value = null
+        _tokenHistory.value = null
+        com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
+        _isLoadingTokenHistory.value = false
+        _globalBackgroundTasks.value = emptyList()
+        _projects.value = loadInitialProjects()
+        _projectsError.value = null
+        lastTokenHistoryFetchAtMs = 0L
+        lastTokenHistorySessionKey = null
+        lastModelCatalogFetchAtMs = 0L
+        lastModelCatalogBaseUrl = null
+        lastObservedAccountEmail = null
+        modelPrefsSyncJob?.cancel()
+        modelPrefsSyncJob = null
+        lastReorderAtMs = 0L
+        lastNotifiedRouteUrl = apiClient.currentBaseUrl
+        lastRemoteOrderUpdatedAtMs = 0L
+        gatewayFolderOrderAnchored = false
+        gatewayCustomConvOrder = emptyMap()
+        gatewayCustomFolderOrder = emptyList()
+        gatewayPinnedFolderIds = emptyList()
+        gatewayPinnedConvOrder = emptyList()
+
+        val restored = loadInitialConversations()
+        if (restored.isEmpty()) {
+            _uiState.value = if (prefs.isPaired()) ConversationListUiState.Loading else ConversationListUiState.Success(emptyList())
+        } else {
+            rawConversations = restored
+        }
+
+        if (prefs.isPaired()) {
+            startAutoRefresh()
+            viewModelScope.launch {
+                val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+                connectionManager?.probeEndpoints(prefs)
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                loadConversations()
+                draftSyncManager?.pullAllOrIncremental()
+                syncConversationOrderFromGateway()
+                loadQuotas()
+                loadProjects()
+                refreshModelCatalogIfNeeded(force = true)
+                prewarmMcpAndSkillsCache()
+            }
+        }
+    }
+
+
+    private fun loadInitialConversations(): List<ConversationItem> {
+        prefs.purgeExpiredTombstones()
+        val drafts = prefs.loadLocalDraftConversations()
+        val cached = prefs.cachedConversationsJson
+        val serverItems = if (!cached.isNullOrBlank()) {
+            try {
+                val list = apiClient.json.decodeFromString<List<ConversationItem>>(cached)
+                list.filter { !it.isDraft && !it.isSubagent && !deletedCascadeIds.contains(it.id) && !prefs.isDeletedConversation(it.id) }
+            } catch (e: Exception) {
+                Log.w("ConvListVM", "Failed to decode cached conversations: ${e.message}")
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val all = drafts + serverItems
+        val sorted = sortConversations(all)
+        if (sorted.isNotEmpty()) {
+            markReorderedNow()
+            updateWorkspaceFilterStats(sorted)
+            updateWorkbenchDerivedState(
+                scoped = sorted.filter { !it.isArchived },
+                filtered = sorted.filter { !it.isArchived }
+            )
+            _uiState.value = ConversationListUiState.Success(sorted)
+            cacheManager?.prewarmSessions(sorted.take(15).map { it.id })
+            liveActivityManager?.syncWithConversations(sorted)
+        }
+        return sorted
+    }
+
+    private fun persistConversationsToCache(list: List<ConversationItem>) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val nonDrafts = list.filter { !it.isDraft && !prefs.isDeletedConversation(it.id) }
+                prefs.cachedConversationsJson = apiClient.json.encodeToString(nonDrafts)
+            } catch (e: Exception) {
+                Log.w("ConvListVM", "Failed to cache conversations: ${e.message}")
+            }
+        }
+    }
+
+    private fun loadInitialProjects(): List<ProjectItem> {
+        val cached = prefs.cachedProjectsJson
+        if (!cached.isNullOrBlank()) {
+            try {
+                return apiClient.json.decodeFromString<List<ProjectItem>>(cached)
+            } catch (e: Exception) {
+                Log.w("ConvListVM", "Failed to decode cached projects: ${e.message}")
+            }
+        }
+        return emptyList()
+    }
+
+    private fun mergeWithLocalConversations(
+        serverList: List<ConversationItem>,
+        forceReorder: Boolean = true
+    ): List<ConversationItem> {
+        prefs.purgeExpiredTombstones()
+        val drafts = prefs.loadLocalDraftConversations()
+        val serverFiltered = serverList.filter {
+            !deletedCascadeIds.contains(it.id) &&
+            !it.isSubagent &&
+            !prefs.isDeletedConversation(it.id)
+        }
+
+        val existingMap = rawConversations.associateBy { it.id }
+
+        // Enrich server items with known local titles/status/stepCount if server is lagging
+        val enrichedServerItems = serverFiltered.map { serverItem ->
+            val local = existingMap[serverItem.id]
+            val healedLocal = if (local != null) {
+                cacheManager?.healConversationTitleIfNeeded(local) ?: local
+            } else {
+                cacheManager?.healConversationTitleIfNeeded(serverItem) ?: serverItem
+            }
+            val resolvedTitle = if ((serverItem.title.isBlank() || serverItem.title == "未命名会话".loc) &&
+                healedLocal.title.isNotBlank() && healedLocal.title != "未命名会话".loc && healedLocal.title != "会话详情".loc) {
+                healedLocal.title
+            } else {
+                serverItem.title
+            }
+            val isRecentlyTriggeredLocally = local?.status == ConversationStatus.RUNNING &&
+                (System.currentTimeMillis() - (local.lastModifiedEpochMs)) in 0..6000L
+            val resolvedStatus = when {
+                isRecentlyTriggeredLocally && serverItem.status == ConversationStatus.IDLE -> ConversationStatus.RUNNING
+                serverItem.status != ConversationStatus.UNKNOWN -> serverItem.status
+                else -> local?.status ?: ConversationStatus.IDLE
+            }
+            val resolvedSteps = maxOf(serverItem.stepCount, local?.stepCount ?: 0)
+            val useLocalWorkspace = serverItem.workspaceName == "Chat" && local?.workspaceName != "Chat" && !local?.workspaceName.isNullOrBlank()
+            val resolvedWorkspace = if (useLocalWorkspace) {
+                local!!.workspaceName
+            } else {
+                serverItem.workspaceName
+            }
+            val resolvedScheduled = if (useLocalWorkspace) {
+                local!!.isScheduledTask
+            } else {
+                serverItem.isScheduledTask
+            }
+            serverItem.withFallbackOrderingMetadata(local).copy(
+                title = resolvedTitle,
+                status = resolvedStatus,
+                stepCount = resolvedSteps,
+                workspaceName = resolvedWorkspace,
+                isScheduledTask = resolvedScheduled
+            )
+        }
+
+        // Server list is authoritative for server conversations.
+        // Any conversation deleted on computer is immediately removed.
+        anchorAndRegisterVisibleFolders(enrichedServerItems)
+        val sorted = sortConversations(drafts + enrichedServerItems)
+        return applyReorderBuffer(sorted, forceReorder)
+    }
+
+    suspend fun loadInitialData(): Boolean {
+        if (!prefs.isPaired()) return false
+        var success = false
+        try {
+            val convResult = apiClient.fetchConversationsConditional(ifNoneMatch = null)
+            convResult.onSuccess { res ->
+                handleConditionalConversationsSuccess(res, forceReorder = true)
+                success = true
+            }.onFailure { err ->
+                if (rawConversations.isNotEmpty()) {
+                    _syncWarningMessage.value = "列表同步失败，当前显示本地缓存：%s".loc(err.message ?: "网络异常".loc)
+                    applyFilter()
+                    success = true
+                } else {
+                    _uiState.value = ConversationListUiState.Success(emptyList())
+                }
+            }
+            apiClient.fetchCockpitQuotas().onSuccess {
+                _quotaData.value = it
+            }
+            apiClient.fetchProjects().onSuccess { list ->
+                _projects.value = list
+                _projectsError.value = null
+                if (list.isNotEmpty()) {
+                    try {
+                        prefs.cachedProjectsJson = apiClient.json.encodeToString(list)
+                    } catch (_: Exception) {}
+                }
+            }
+            loadModelCatalog(force = false)
+            prewarmMcpAndSkillsCache()
+        } catch (e: Exception) {
+            Log.w("ConvListVM", "loadInitialData failed: ${e.message}")
+        }
+        return success
+    }
+
+    private fun prewarmMcpAndSkillsCache() {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                apiClient.fetchMcpServerStates().onSuccess { prefs.saveCachedMcpServers(it) }
+                apiClient.fetchAllSkills().onSuccess { prefs.saveCachedSkills(it) }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun refresh(onComplete: (() -> Unit)? = null) {
+        if (!prefs.isPaired()) {
+            _uiState.value = ConversationListUiState.Success(emptyList())
+            onComplete?.invoke()
+            return
+        }
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            try {
+                val cm = connectionManager
+                if (cm != null) {
+                    val isLinkUnhealthy = !eventsClient.snapshot.value.connected
+                    val switchedToLan = cm.probeLanFastIfNeeded(prefs, force = isLinkUnhealthy)
+                    if (switchedToLan) {
+                        lastNotifiedRouteUrl = apiClient.currentBaseUrl
+                        eventsClient.reconnect()
+                    } else if (isLinkUnhealthy) {
+                        val before = apiClient.currentBaseUrl
+                        val elected = cm.probeEndpoints(prefs)
+                        if (elected != null && !ConnectionManager.isSameEndpoint(before, elected)) {
+                            lastNotifiedRouteUrl = elected
+                            eventsClient.reconnect()
+                        } else {
+                            eventsClient.reconnectIfStale()
+                        }
+                    } else {
+                        eventsClient.reconnectIfStale()
+                    }
+                } else {
+                    eventsClient.reconnectIfStale()
+                }
+
+                val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+                val attemptedBase = apiClient.currentBaseUrl
+                // Manual pull-to-refresh always bypasses ETag so the user gets a guaranteed fresh snapshot.
+                conversationsListETag = null
+                val firstConvResult = apiClient.fetchConversationsConditional(ifNoneMatch = null)
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                val convResult = if (firstConvResult.isFailure && probeAndDetectRouteChange(attemptedBase)) {
+                    if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                    lastNotifiedRouteUrl = apiClient.currentBaseUrl
+                    eventsClient.reconnect()
+                    apiClient.fetchConversationsConditional(ifNoneMatch = null)
+                } else {
+                    firstConvResult
+                }
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                convResult.onSuccess { res ->
+                    handleConditionalConversationsSuccess(res, forceReorder = true)
+                }.onFailure { err ->
+                    if (rawConversations.isEmpty()) {
+                        _uiState.value = ConversationListUiState.Error(err.message ?: "无法获取会话列表".loc)
+                    } else {
+                        _syncWarningMessage.value = "列表同步失败，当前显示本地缓存：%s".loc(err.message ?: "网络异常".loc)
+                    }
+                }
+
+                // Refresh secondary data concurrently in background so pull-to-refresh retracts promptly once the list updates.
+                if (convResult.isSuccess) {
+                    viewModelScope.launch {
+                        val quotaAttemptBase = apiClient.currentBaseUrl
+                        val firstQuota = apiClient.fetchCockpitQuotas()
+                        val quotaResult = if (firstQuota.isFailure && probeAndDetectRouteChange(quotaAttemptBase)) {
+                            apiClient.fetchCockpitQuotas()
+                        } else {
+                            firstQuota
+                        }
+                        quotaResult.onSuccess {
+                            _quotaData.value = it
+                        }
+                    }
+                    viewModelScope.launch {
+                        apiClient.fetchGlobalBackgroundTasks().onSuccess {
+                            _globalBackgroundTasks.value = it
+                        }
+                    }
+                    viewModelScope.launch {
+                        apiClient.fetchProjects().onSuccess { list ->
+                            _projects.value = list
+                            _projectsError.value = null
+                            if (list.isNotEmpty()) {
+                                try {
+                                    prefs.cachedProjectsJson = apiClient.json.encodeToString(list)
+                                } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                    loadModelCatalog(force = true)
+                }
+            } finally {
+                _isRefreshing.value = false
+                onComplete?.invoke()
+            }
+        }
+    }
+
+    fun loadConversations(force: Boolean = false) {
+        if (!prefs.isPaired()) {
+            _uiState.value = ConversationListUiState.Success(emptyList())
+            return
+        }
+        if (force) {
+            conversationsListETag = null
+        }
+        // 升级自检结果随列表一起刷新（一次很小的 GET），失败时保持上一次结果
+        viewModelScope.launch { apiClient.refreshGatewayCompat() }
+        refreshModelCatalogIfNeeded(force = false)
+        viewModelScope.launch {
+            apiClient.fetchGlobalBackgroundTasks().onSuccess {
+                _globalBackgroundTasks.value = it
+            }
+        }
+        viewModelScope.launch {
+            val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+            val attemptedBase = apiClient.currentBaseUrl
+            val etag = if (force || rawConversations.isEmpty()) null else conversationsListETag
+            val firstResult = apiClient.fetchConversationsConditional(ifNoneMatch = etag)
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+            val result = if (firstResult.isFailure && probeAndDetectRouteChange(attemptedBase)) {
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                conversationsListETag = null
+                apiClient.fetchConversationsConditional(ifNoneMatch = null)
+            } else {
+                firstResult
+            }
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+            result.onSuccess { res ->
+                handleConditionalConversationsSuccess(res, forceReorder = true)
+                if (_quotaData.value == null) {
+                    loadQuotas()
+                }
+            }.onFailure { err ->
+                if (rawConversations.isEmpty()) {
+                    _uiState.value = ConversationListUiState.Error(err.message ?: "无法获取会话列表".loc)
+                } else {
+                    _syncWarningMessage.value = "列表同步失败，当前显示本地缓存：%s".loc(err.message ?: "网络异常".loc)
+                }
+            }
+        }
+    }
+
+    fun loadQuotas() {
+        viewModelScope.launch {
+            val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+            val attemptedBase = apiClient.currentBaseUrl
+            val firstResult = apiClient.fetchCockpitQuotas()
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+            val result = if (firstResult.isFailure && probeAndDetectRouteChange(attemptedBase)) {
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                apiClient.fetchCockpitQuotas()
+            } else {
+                firstResult
+            }
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+            result.onSuccess {
+                _quotaData.value = it
+            }
+        }
+    }
+
+    fun refreshQuotas(lazy: Boolean = false) {
+        if (!prefs.isPaired()) return
+        if (lazy) {
+            if (isLazyRefreshingQuota) return
+            isLazyRefreshingQuota = true
+        } else {
+            _isRefreshingQuota.value = true
+        }
+        val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+        val initialUpdatedAt = _quotaData.value?.updatedAt ?: 0L
+        viewModelScope.launch {
+            try {
+                val attemptedBase = apiClient.currentBaseUrl
+                val firstResult = apiClient.refreshCockpitQuotas(lazy = lazy)
+                val result = if (firstResult.isFailure && probeAndDetectRouteChange(attemptedBase)) {
+                    apiClient.refreshCockpitQuotas(lazy = lazy)
+                } else {
+                    firstResult
+                }
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                val resp = result.getOrNull() ?: return@launch
+                _quotaData.value = resp
+
+                // Only poll briefly when gateway explicitly indicates background backup refresh is still running.
+                if (resp.refreshStatus == "in_flight") {
+                    val baseline = maxOf(initialUpdatedAt, resp.updatedAt)
+                    val deadline = System.currentTimeMillis() + if (lazy) 30_000L else 45_000L
+                    while (System.currentTimeMillis() < deadline) {
+                        kotlinx.coroutines.delay(2_000L)
+                        if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+                        val polled = apiClient.fetchCockpitQuotas().getOrNull() ?: continue
+                        _quotaData.value = polled
+                        if (polled.updatedAt > baseline) break
+                    }
+                }
+            } finally {
+                if (lazy) {
+                    isLazyRefreshingQuota = false
+                } else {
+                    _isRefreshingQuota.value = false
+                }
+            }
+        }
+    }
+
+    fun loadTokenHistory(force: Boolean = false) {
+        if (!prefs.isPaired()) return
+        if (_isLoadingTokenHistory.value) return
+        val sessionKey = prefs.deviceToken.orEmpty()
+        val nowMs = System.currentTimeMillis()
+        if (!force && _tokenHistory.value != null && lastTokenHistorySessionKey == sessionKey) {
+            val elapsedMs = nowMs - lastTokenHistoryFetchAtMs
+            if (elapsedMs in 0L until TOKEN_HISTORY_REFRESH_INTERVAL_MS) return
+        }
+        _isLoadingTokenHistory.value = true
+        viewModelScope.launch {
+            try {
+                val attemptedBase = apiClient.currentBaseUrl
+                val firstResult = apiClient.fetchTokenHistory(force = force)
+                val result = if (firstResult.isFailure && probeAndDetectRouteChange(attemptedBase)) {
+                    apiClient.fetchTokenHistory(force = force)
+                } else {
+                    firstResult
+                }
+                result.onSuccess {
+                    _tokenHistory.value = it
+                    com.antigravity.mobile.data.model.TokenHistoryCache.history.value = it
+                    lastTokenHistoryFetchAtMs = System.currentTimeMillis()
+                    lastTokenHistorySessionKey = sessionKey
+                }
+            } finally {
+                _isLoadingTokenHistory.value = false
+            }
+        }
+    }
+
+    fun switchCockpitAccount(accountId: String) {
+        viewModelScope.launch {
+            apiClient.switchCockpitAccount(accountId).onSuccess {
+                loadQuotas()
+                loadConversations()
+                loadModelCatalog(force = true)
+            }
+        }
+    }
+
+    fun loadProjects() {
+        if (!prefs.isPaired()) {
+            if (_projects.value.isEmpty()) {
+                _projectsError.value = "请先配对电脑终端".loc
+            }
+            return
+        }
+
+        _isLoadingProjects.value = true
+        _projectsError.value = null
+        viewModelScope.launch {
+            val result = apiClient.fetchProjects()
+            result.onSuccess { list ->
+                _projects.value = list
+                _projectsError.value = null
+                if (list.isNotEmpty()) {
+                    try {
+                        prefs.cachedProjectsJson = apiClient.json.encodeToString(list)
+                    } catch (_: Exception) {}
+                }
+            }.onFailure { err ->
+                Log.e("ConvListVM", "Failed to load projects: ${err.message}", err)
+                if (_projects.value.isEmpty()) {
+                    _projectsError.value = "拉取工作区失败: %s".loc(err.message ?: "网络或网关异常".loc)
+                }
+            }
+            _isLoadingProjects.value = false
+        }
+    }
+
+    fun upsertConversation(item: ConversationItem) {
+        if (item.isSubagent || deletedCascadeIds.contains(item.id)) return
+
+        val existingIndex = rawConversations.indexOfFirst { it.id == item.id }
+        val updatedList = if (existingIndex >= 0) {
+            val old = rawConversations[existingIndex]
+            val merged = old.copy(
+                title = if (item.title.isNotBlank() && item.title != "未命名会话".loc && item.title != "会话详情".loc) item.title else old.title,
+                status = if (item.status != ConversationStatus.UNKNOWN) item.status else old.status,
+                stepCount = maxOf(old.stepCount, item.stepCount),
+                workspaceName = if (item.workspaceName.isNotBlank() && item.workspaceName != "Chat") item.workspaceName else old.workspaceName,
+                isScheduledTask = if (item.workspaceName.isNotBlank() && item.workspaceName != "Chat") (item.isScheduledTask || (item.workspaceName == old.workspaceName && old.isScheduledTask)) else old.isScheduledTask,
+                lastModifiedTime = old.lastModifiedTime,
+                isUnread = item.isUnread,
+                hasSwarm = item.hasSwarm || old.hasSwarm,
+                swarmWorkingCount = if (item.hasSwarm) item.swarmWorkingCount else old.swarmWorkingCount,
+                swarmTotalMembers = if (item.hasSwarm) item.swarmTotalMembers else old.swarmTotalMembers
+            )
+            val list = rawConversations.toMutableList()
+            list[existingIndex] = merged
+            list
+        } else {
+            listOf(item) + rawConversations
+        }
+        rawConversations = updatedList
+        persistConversationsToCache(updatedList)
+        applyFilter()
+    }
+
+    fun createLocalDraftSession(
+        project: ProjectItem,
+        draftText: String = "",
+        draftSlashCommands: List<com.antigravity.mobile.data.model.SlashCommandOption> = emptyList()
+    ): LocalDraftSession {
+        return prefs.createLocalDraftSession(project, draftText, draftSlashCommands)
+    }
+
+    fun notifySessionFocus(cascadeId: String) {
+        if (cascadeId.startsWith("local_draft_")) return
+        apiClient.notifySessionFocus(cascadeId)
+    }
+
+    fun markConversationAsRead(cascadeId: String) {
+        if (cascadeId.startsWith("local_draft_")) return
+        val target = rawConversations.find { it.id == cascadeId }
+        val modTime = target?.lastModifiedTime?.let { ConversationItem.parseIsoDate(it) } ?: 0L
+        val viewTime = maxOf(System.currentTimeMillis(), modTime + 1000L)
+        prefs.setLastViewTime(cascadeId, viewTime)
+
+        rawConversations = rawConversations.map { item ->
+            if (item.id == cascadeId) item.copy(isUnread = false) else item
+        }
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+
+        viewModelScope.launch {
+            apiClient.markConversationAsRead(cascadeId, viewTime)
+        }
+    }
+
+    fun deleteConversation(cascadeId: String) {
+        liveActivityManager?.cancelActivity(cascadeId)
+        deletedCascadeIds.add(cascadeId)
+        prefs.recordDeletedConversation(cascadeId)
+        cacheManager?.deleteSession(cascadeId)
+        if (cascadeId.startsWith("local_draft_")) {
+            draftSyncManager?.deleteDraftRemotely(cascadeId, reason = "deleted", force = true)
+            prefs.deleteLocalDraftSession(cascadeId)
+            rawConversations = rawConversations.filter { it.id != cascadeId }
+            persistConversationsToCache(rawConversations)
+            applyFilter()
+            return
+        }
+        rawConversations = rawConversations.filter { it.id != cascadeId }
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+
+        viewModelScope.launch {
+            apiClient.deleteConversation(cascadeId).onSuccess {
+                loadConversations()
+            }
+        }
+    }
+
+    fun togglePinConversation(cascadeId: String) {
+        val current = rawConversations.find { it.id == cascadeId }
+        if (current?.isSideQuestion == true) return
+        val willPin = prefs.togglePin(cascadeId)
+        val nextPinnedOrder = gatewayPinnedConvOrder.filter { it != cascadeId }.toMutableList()
+        if (willPin) {
+            nextPinnedOrder.add(0, cascadeId)
+        }
+        gatewayPinnedConvOrder = nextPinnedOrder
+        rawConversations = rawConversations.map { item ->
+            if (item.id == cascadeId) item.copy(isPinned = willPin) else item
+        }
+        rawConversations = sortConversations(rawConversations)
+        markReorderedNow()
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+
+        viewModelScope.launch {
+            apiClient.setConversationPinned(cascadeId, willPin)
+            if (prefs.isPaired()) {
+                apiClient.updateConversationOrder(pinnedConversationOrder = nextPinnedOrder)
+            }
+        }
+    }
+
+    fun toggleStarConversation(cascadeId: String) {
+        val current = rawConversations.find { it.id == cascadeId } ?: return
+        if (current.isDraft) return
+        val willStar = !current.isStarred
+        rawConversations = rawConversations.map { item ->
+            if (item.id == cascadeId) item.copy(isStarred = willStar) else item
+        }
+        if (!willStar && _selectedWorkspaceFilter.value == WorkspaceFilter.Starred && rawConversations.none { !it.isSubagent && !it.isArchived && it.isStarred }) {
+            _selectedWorkspaceFilter.value = null
+        }
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+
+        viewModelScope.launch {
+            apiClient.setCascadeStarred(cascadeId, willStar).onFailure {
+                rawConversations = rawConversations.map { item ->
+                    if (item.id == cascadeId) item.copy(isStarred = !willStar) else item
+                }
+                persistConversationsToCache(rawConversations)
+                applyFilter()
+            }
+        }
+    }
+
+    fun toggleArchiveConversation(cascadeId: String) {
+        val current = rawConversations.find { it.id == cascadeId } ?: return
+        if (current.isDraft || current.isSideQuestion) return
+        val willArchive = !current.isArchived
+        rawConversations = rawConversations.map { item ->
+            if (item.id == cascadeId) item.copy(isArchived = willArchive, isUnread = if (willArchive) false else item.isUnread) else item
+        }
+        if (!willArchive && _selectedWorkspaceFilter.value == WorkspaceFilter.Archived && rawConversations.none { !it.isSubagent && it.isArchived }) {
+            _selectedWorkspaceFilter.value = null
+        }
+        rawConversations = sortConversations(rawConversations)
+        markReorderedNow()
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+
+        viewModelScope.launch {
+            apiClient.setConversationArchived(cascadeId, willArchive).onFailure {
+                rawConversations = rawConversations.map { item ->
+                    if (item.id == cascadeId) item.copy(isArchived = !willArchive) else item
+                }
+                rawConversations = sortConversations(rawConversations)
+                persistConversationsToCache(rawConversations)
+                applyFilter()
+            }
+        }
+    }
+
+    fun renameConversation(cascadeId: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isBlank()) return
+
+        val originalItem = rawConversations.find { it.id == cascadeId }
+        if (originalItem?.isDraft == true || originalItem?.isSideQuestion == true) return
+        val originalTitle = originalItem?.title ?: ""
+        if (trimmed == originalTitle) return
+
+        // 1. Optimistic UI and local cache update
+        cacheManager?.updateSessionTitle(cascadeId, trimmed)
+        rawConversations = rawConversations.map { item ->
+            if (item.id == cascadeId) item.copy(title = trimmed) else item
+        }
+        persistConversationsToCache(rawConversations)
+        applyFilter()
+        liveActivityManager?.syncWithConversations(rawConversations)
+
+        // 2. Upstream remote synchronization
+        viewModelScope.launch {
+            apiClient.renameConversation(cascadeId, trimmed).onSuccess {
+                loadConversations()
+            }.onFailure { err ->
+                Log.e("ConvListVM", "Failed to rename conversation $cascadeId: ${err.message}")
+                if (originalItem != null) {
+                    cacheManager?.updateSessionTitle(cascadeId, originalTitle)
+                    rawConversations = rawConversations.map { item ->
+                        if (item.id == cascadeId) item.copy(title = originalTitle) else item
+                    }
+                    persistConversationsToCache(rawConversations)
+                    applyFilter()
+                    liveActivityManager?.syncWithConversations(rawConversations)
+                }
+            }
+        }
+    }
+
+    fun updateProjectAlias(project: ProjectItem, newAlias: String) {
+        val trimmed = newAlias.trim()
+        val targetPath = project.path.ifBlank { project.uri }
+        val updatedAlias = trimmed.ifEmpty { null }
+
+        // 1. Optimistic update in-memory projects state flow
+        val currentList = _projects.value
+        val updatedList = currentList.map { item ->
+            val itemPath = item.path.ifBlank { item.uri }
+            if (itemPath == targetPath || (item.id.isNotBlank() && item.id == project.id)) {
+                item.copy(alias = updatedAlias)
+            } else {
+                item
+            }
+        }
+        _projects.value = updatedList
+
+        // 2. Persist to local cache for instant cold starts
+        try {
+            prefs.cachedProjectsJson = apiClient.json.encodeToString(updatedList)
+        } catch (e: Exception) {
+            Log.w("ConvListVM", "Failed to cache updated projects: ${e.message}")
+        }
+
+        // 3. Asynchronously sync to gateway host
+        viewModelScope.launch {
+            apiClient.updateProjectAlias(targetPath, trimmed).onFailure { err ->
+                Log.e("ConvListVM", "Failed to sync project alias to gateway: ${err.message}")
+            }
+        }
+    }
+
+    /** 按 3 分钟节流或主机/路由变更自动静默刷新模型目录，对齐 iOS ModelCatalogStore.refreshIfNeeded。 */
+    fun refreshModelCatalogIfNeeded(force: Boolean = false) {
+        if (!prefs.isPaired() || isLoadingModelCatalog) return
+        val currentBase = apiClient.currentBaseUrl
+        val nowMs = System.currentTimeMillis()
+        val sameBase = ConnectionManager.isSameEndpoint(lastModelCatalogBaseUrl, currentBase)
+        if (!force && sameBase && prefs.cachedModelCatalog?.live == true) {
+            val elapsedMs = nowMs - lastModelCatalogFetchAtMs
+            if (elapsedMs in 0L until MODEL_CATALOG_REFRESH_INTERVAL_MS) return
+        }
+        viewModelScope.launch {
+            loadModelCatalog(force = force)
+        }
+    }
+
+    /** 用户在设置页主动修改首选/次选模型：立即更新本地并按 Last-Write-Wins 通过网关按当前账号持久化保存。 */
+    fun saveFavoriteModels(favorite1: String, favorite2: String) {
+        val fav1 = favorite1.trim()
+        val fav2 = favorite2.trim()
+        if (fav1.isNotEmpty()) prefs.favoriteModel1 = fav1
+        if (fav2.isNotEmpty()) prefs.favoriteModel2 = fav2
+        val gen = ++modelPrefsMutationGen
+        val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+        val targetFav1 = prefs.favoriteModel1
+        val targetFav2 = prefs.favoriteModel2
+        modelPrefsSyncJob?.cancel()
+        modelPrefsSyncJob = viewModelScope.launch {
+            apiClient.saveModelPreferences(
+                favoriteModel1 = targetFav1,
+                favoriteModel2 = targetFav2,
+                ifUnset = false
+            ).onSuccess { saved ->
+                if (modelPrefsMutationGen != gen ||
+                    com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch
+                ) return@onSuccess
+                val cur = prefs.modelCatalogFlow.value ?: prefs.cachedModelCatalog
+                if (cur != null) {
+                    prefs.updateModelCatalog(
+                        cur.copy(
+                            accountEmail = saved.account.ifBlank { cur.accountEmail },
+                            modelPreferences = saved
+                        ),
+                        allowAdoptRemote = false
+                    )
+                }
+            }
+        }
+    }
+
+    /** 设置页「默认模型」、下拉刷新与切号刷新用：向网关取可选模型目录并同步跨端账号偏好。 */
+    suspend fun loadModelCatalog(force: Boolean = false): Result<com.antigravity.mobile.data.model.ModelsResponse> {
+        isLoadingModelCatalog = true
+        val startGen = modelPrefsMutationGen
+        val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+        return try {
+            val attemptedBase = apiClient.currentBaseUrl
+            val firstResult = apiClient.getModels(refresh = force)
+            val result = if (firstResult.isFailure && probeAndDetectRouteChange(attemptedBase)) {
+                apiClient.getModels(refresh = force)
+            } else {
+                firstResult
+            }
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) {
+                return result
+            }
+            result.onSuccess { catalog ->
+                val allowAdopt = (startGen == modelPrefsMutationGen)
+                prefs.updateModelCatalog(catalog, allowAdoptRemote = allowAdopt)
+                lastModelCatalogFetchAtMs = System.currentTimeMillis()
+                lastModelCatalogBaseUrl = apiClient.currentBaseUrl
+                if (allowAdopt && prefs.shouldSeedModelPreferencesToGateway(catalog)) {
+                    val seedFav1 = prefs.favoriteModel1
+                    val seedFav2 = prefs.favoriteModel2
+                    viewModelScope.launch {
+                        apiClient.saveModelPreferences(
+                            favoriteModel1 = seedFav1,
+                            favoriteModel2 = seedFav2,
+                            ifUnset = true
+                        )
+                    }
+                }
+            }
+        } finally {
+            isLoadingModelCatalog = false
+        }
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        if (_searchQuery.value != query) {
+            _searchCollapsedBranchParentIds.value = emptySet()
+        }
+        _searchQuery.value = query
+        applyFilter()
+        searchContent(query.trim())
+    }
+
+    fun toggleBranchGroup(parentId: String, hasAction: Boolean) {
+        val isSearching = _searchQuery.value.trim().isNotEmpty()
+        if (isSearching) {
+            val cur = _searchCollapsedBranchParentIds.value
+            _searchCollapsedBranchParentIds.value = if (parentId in cur) cur - parentId else cur + parentId
+            return
+        }
+        val currentlyExpanded = if (hasAction) {
+            parentId !in _manuallyCollapsedActionBranchParentIds.value
+        } else {
+            parentId in _expandedBranchParentIds.value
+        }
+        if (currentlyExpanded) {
+            _expandedBranchParentIds.value = _expandedBranchParentIds.value - parentId
+            if (hasAction) {
+                _manuallyCollapsedActionBranchParentIds.value = _manuallyCollapsedActionBranchParentIds.value + parentId
+            }
+        } else {
+            _manuallyCollapsedActionBranchParentIds.value = _manuallyCollapsedActionBranchParentIds.value - parentId
+            _expandedBranchParentIds.value = _expandedBranchParentIds.value + parentId
+        }
+    }
+
+    companion object {
+        /** 将有序会话列表归组为顶层节点及其拍平后的附属旁路列表（支持多层旁路拍平，避免套娃折叠）。 */
+        fun groupConversationsWithBranches(items: List<ConversationItem>): List<BranchGroup> {
+            if (items.isEmpty()) return emptyList()
+            val byId = HashMap<String, ConversationItem>(items.size)
+            for (item in items) {
+                if (!byId.containsKey(item.id)) byId[item.id] = item
+            }
+            val branchesByRoot = LinkedHashMap<String, MutableList<ConversationItem>>()
+            val roots = ArrayList<ConversationItem>(items.size)
+
+            fun resolveVisibleRootId(item: ConversationItem): String? {
+                if (!item.isSideQuestion) return null
+                var currentParentId = item.branchParentId?.trim()
+                var highestVisibleAncestor: String? = null
+                val visited = HashSet<String>()
+                visited.add(item.id)
+                while (!currentParentId.isNullOrEmpty() && visited.add(currentParentId)) {
+                    val parent = byId[currentParentId] ?: break
+                    highestVisibleAncestor = parent.id
+                    if (!parent.isSideQuestion) break
+                    currentParentId = parent.branchParentId?.trim()
+                }
+                return highestVisibleAncestor
+            }
+
+            for (item in items) {
+                val rootId = resolveVisibleRootId(item)
+                if (rootId != null) {
+                    branchesByRoot.getOrPut(rootId) { mutableListOf() }.add(item)
+                } else {
+                    roots.add(item)
+                }
+            }
+            val groups = roots.mapTo(ArrayList(roots.size)) { root ->
+                BranchGroup(root = root, branches = branchesByRoot[root.id].orEmpty())
+            }
+            // 防御性兜底：极端环引用情况下不丢失任何会话
+            val emitted = HashSet<String>(items.size)
+            for (group in groups) {
+                emitted.add(group.root.id)
+                for (b in group.branches) emitted.add(b.id)
+            }
+            if (emitted.size < items.size) {
+                for (item in items) {
+                    if (emitted.add(item.id)) {
+                        groups.add(BranchGroup(root = item, branches = emptyList()))
+                    }
+                }
+            }
+            return groups
+        }
+    }
+
+    fun toggleWorkspaceFilter(item: ConversationItem) {
+        val target = if (item.isPureChat) WorkspaceFilter.Chat else WorkspaceFilter.Workspace(item.workspaceName)
+        _selectedWorkspaceFilter.value = if (_selectedWorkspaceFilter.value == target) null else target
+        applyFilter()
+        if (_searchQuery.value.isNotBlank()) {
+            searchContent(_searchQuery.value.trim())
+        }
+    }
+
+    fun selectWorkspaceFilter(filter: WorkspaceFilter) {
+        if (_selectedWorkspaceFilter.value == filter) return
+        _selectedWorkspaceFilter.value = filter
+        applyFilter()
+        if (_searchQuery.value.isNotBlank()) {
+            searchContent(_searchQuery.value.trim())
+        }
+    }
+
+    fun clearWorkspaceFilter() {
+        if (_selectedWorkspaceFilter.value == null) return
+        _selectedWorkspaceFilter.value = null
+        applyFilter()
+        if (_searchQuery.value.isNotBlank()) {
+            searchContent(_searchQuery.value.trim())
+        }
+    }
+
+    fun resolveProjectForFilter(filter: WorkspaceFilter): ProjectItem? {
+        return when (filter) {
+            is WorkspaceFilter.Chat -> ProjectItem.PURE_CHAT
+            is WorkspaceFilter.Starred -> null
+            is WorkspaceFilter.Archived -> null
+            is WorkspaceFilter.Workspace -> {
+                _projects.value.firstOrNull { !it.isPureChat && (it.name == filter.name || it.displayName == filter.name) }
+                    ?: rawConversations
+                        .asSequence()
+                        .filter { filter.matches(it) }
+                        .mapNotNull { it.draftProject }
+                        .firstOrNull { !it.isPureChat }
+            }
+        }
+    }
+
+    private fun updateWorkspaceFilterStats(source: List<ConversationItem>) {
+        val visible = source.filter { !it.isSubagent && !it.isArchived }
+        val archived = source.filter { !it.isSubagent && it.isArchived }
+        _totalVisibleCount.value = visible.size
+        _archivedCount.value = archived.size
+
+        var chatCount = 0
+        var chatLatest = 0L
+        val workspaces = LinkedHashMap<String, Triple<Int, Long, Boolean>>()
+
+        for (item in visible) {
+            val modified = item.lastModifiedEpochMs
+            if (item.isPureChat) {
+                chatCount += 1
+                if (modified > chatLatest) chatLatest = modified
+            } else {
+                val existing = workspaces[item.workspaceName]
+                if (existing != null) {
+                    workspaces[item.workspaceName] = Triple(
+                        existing.first + 1,
+                        maxOf(existing.second, modified),
+                        existing.third || item.isScheduledTask
+                    )
+                } else {
+                    workspaces[item.workspaceName] = Triple(1, modified, item.isScheduledTask)
+                }
+            }
+        }
+
+        val options = mutableListOf<WorkspaceFilterOption>()
+        if (chatCount > 0) {
+            options.add(WorkspaceFilterOption(WorkspaceFilter.Chat, chatCount, chatLatest))
+        }
+        val sortedProjects = workspaces
+            .map { (name, stats) ->
+                WorkspaceFilterOption(
+                    filter = WorkspaceFilter.Workspace(name),
+                    count = stats.first,
+                    latestModifiedMs = stats.second,
+                    isScheduledTask = stats.third
+                )
+            }
+            .sortedWith(
+                compareByDescending<WorkspaceFilterOption> { it.latestModifiedMs }
+                    .thenBy { it.filter.displayName.lowercase(Locale.getDefault()) }
+            )
+        options.addAll(sortedProjects)
+        if (archived.isNotEmpty()) {
+            val latestArchived = archived.maxOfOrNull { it.lastModifiedEpochMs } ?: 0L
+            options.add(WorkspaceFilterOption(WorkspaceFilter.Archived, archived.size, latestArchived))
+        }
+        _workspaceFilterOptions.value = options
+
+        val activeFilter = _selectedWorkspaceFilter.value
+        _workspaceTotalCount.value = when (activeFilter) {
+            null -> visible.size
+            is WorkspaceFilter.Archived -> archived.size
+            else -> visible.count { activeFilter.matches(it) }
+        }
+        _hiddenPendingApprovalCount.value = if (activeFilter == null) {
+            0
+        } else {
+            visible.count { it.status == ConversationStatus.ACTION && !activeFilter.matches(it) }
+        }
+    }
+
+    /** 输入停顿 350ms 后再查；少于 2 个字符不查（单字命中太泛）。 */
+    private fun searchContent(query: String) {
+        contentSearchJob?.cancel()
+        // 当前 Antigravity 没有 SearchConversations 时只保留按标题过滤，不再发必然失败的请求
+        if (!GatewayCompatStore.isAvailable(GatewayFeature.SEARCH) || query.codePointCount(0, query.length) < 2) {
+            _contentResults.value = emptyList()
+            _isSearchingContent.value = false
+            return
+        }
+        _isSearchingContent.value = true
+        contentSearchJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(350)
+            apiClient.searchConversations(query)
+                .onSuccess { results ->
+                    // 子代理会话不在列表里展示，也不作为搜索结果；同时遵守当前项目筛选
+                    val activeFilter = _selectedWorkspaceFilter.value
+                    val scopedIds = rawConversations
+                        .filter { !it.isSubagent && (activeFilter?.matches(it) ?: true) }
+                        .map { it.id }
+                        .toSet()
+                    _contentResults.value = if (activeFilter != null) {
+                        results.filter { it.cascadeId in scopedIds }
+                    } else {
+                        results.filter { scopedIds.isEmpty() || it.cascadeId in scopedIds }
+                    }
+                }
+                .onFailure {
+                    Log.w("ConvListVM", "Content search failed: ${it.message}")
+                    _contentResults.value = emptyList()
+                }
+            _isSearchingContent.value = false
+        }
+    }
+
+    private fun updateWorkbenchDerivedState(
+        scoped: List<ConversationItem>,
+        filtered: List<ConversationItem>
+    ) {
+        val activeFilter = _selectedWorkspaceFilter.value
+        val query = _searchQuery.value.trim()
+        val hasLocalDraft: (String) -> Boolean = { id -> prefs.hasDraft(id) }
+        val counts = WorkbenchGroupingEngine.computeStatusFilterCounts(scoped, hasLocalDraft)
+        _statusFilterCounts.value = counts
+
+        val grouped = activeFilter == null && prefs.groupConversationsByWorkspace && query.isEmpty()
+        _isGroupedByWorkspace.value = grouped
+
+        val isArchivedScope = activeFilter == WorkspaceFilter.Archived
+        val statusFilterActive = _selectedStatusFilter.value != StatusQuickFilter.ALL
+        val pinnedSet = gatewayPinnedFolderIds.toHashSet()
+        val collapsedSet = _collapsedFolderIds.value
+        val expandedOverflowSet = _expandedOverflowFolderKeys.value
+
+        if (grouped) {
+            val sections = WorkbenchGroupingEngine.buildWorkspaceSections(
+                items = filtered,
+                sortOrder = prefs.conversationSortOrder,
+                pinnedFolderIds = pinnedSet,
+                customFolderOrder = gatewayCustomFolderOrder,
+                collapsedFolderIds = collapsedSet,
+                expandedOverflowFolderKeys = expandedOverflowSet,
+                manualConversationRanks = gatewayCustomConvOrder,
+                isArchivedScope = isArchivedScope,
+                isSearchOrStatusFiltered = statusFilterActive,
+                forceExpandedAll = statusFilterActive,
+                hasLocalDraft = hasLocalDraft
+            )
+            _workspaceSections.value = sections
+            _allWorkspaceSections.value = if (statusFilterActive) {
+                WorkbenchGroupingEngine.buildWorkspaceSections(
+                    items = arrangeBranchTree(scoped),
+                    sortOrder = prefs.conversationSortOrder,
+                    pinnedFolderIds = pinnedSet,
+                    customFolderOrder = gatewayCustomFolderOrder,
+                    collapsedFolderIds = collapsedSet,
+                    expandedOverflowFolderKeys = expandedOverflowSet,
+                    manualConversationRanks = gatewayCustomConvOrder,
+                    isArchivedScope = isArchivedScope,
+                    isSearchOrStatusFiltered = false,
+                    forceExpandedAll = false,
+                    hasLocalDraft = hasLocalDraft
+                )
+            } else {
+                sections
+            }
+        } else {
+            _workspaceSections.value = emptyList()
+            _allWorkspaceSections.value = if (prefs.groupConversationsByWorkspace && scoped.isNotEmpty() && !isArchivedScope) {
+                WorkbenchGroupingEngine.buildWorkspaceSections(
+                    items = arrangeBranchTree(rawConversations.filter { !it.isArchived }),
+                    sortOrder = prefs.conversationSortOrder,
+                    pinnedFolderIds = pinnedSet,
+                    customFolderOrder = gatewayCustomFolderOrder,
+                    collapsedFolderIds = collapsedSet,
+                    expandedOverflowFolderKeys = expandedOverflowSet,
+                    manualConversationRanks = gatewayCustomConvOrder,
+                    isArchivedScope = false,
+                    isSearchOrStatusFiltered = false,
+                    forceExpandedAll = false,
+                    hasLocalDraft = hasLocalDraft
+                )
+            } else {
+                emptyList()
+            }
+        }
+    }
+
+    private fun applyFilter() {
+        updateWorkspaceFilterStats(rawConversations)
+        val activeFilter = _selectedWorkspaceFilter.value
+        val scoped = if (activeFilter == null) {
+            rawConversations.filter { !it.isArchived }
+        } else {
+            rawConversations.filter { activeFilter.matches(it) }
+        }
+        val effectiveStatusFilter = if (prefs.showHomeStatusFilterBar) {
+            _selectedStatusFilter.value
+        } else {
+            StatusQuickFilter.ALL
+        }
+        val statusScoped = WorkbenchGroupingEngine.filterByStatus(scoped, effectiveStatusFilter) { id ->
+            prefs.hasDraft(id)
+        }
+        val query = _searchQuery.value.trim().lowercase()
+        val filtered = if (query.isEmpty()) {
+            arrangeBranchTree(statusScoped)
+        } else {
+            arrangeBranchTree(
+                statusScoped.filter {
+                    it.title.lowercase().contains(query) ||
+                        it.workspaceName.lowercase().contains(query) ||
+                        (it.branchParentTitle?.lowercase()?.contains(query) == true) ||
+                        it.id.lowercase().contains(query)
+                }
+            )
+        }
+        updateWorkbenchDerivedState(scoped = scoped, filtered = filtered)
+        _uiState.value = ConversationListUiState.Success(filtered)
+    }
+
+    /** Unfiltered (ignores the search box) list of top-level conversations, for share-target pickers. */
+    fun allConversations(): List<ConversationItem> = rawConversations.filter { !it.isSubagent }
+
+    fun getConversation(cascadeId: String): ConversationItem? {
+        return rawConversations.find { it.id == cascadeId }
+    }
+
+    fun getWorkspaceName(cascadeId: String): String? {
+        return rawConversations.find { it.id == cascadeId }?.workspaceName
+            ?: prefs.getLocalDraftSession(cascadeId)?.let { if (it.project.isPureChat) "Chat" else it.project.name }
+    }
+
+    fun getDraftProject(cascadeId: String): ProjectItem? {
+        return rawConversations.find { it.id == cascadeId }?.draftProject
+            ?: prefs.getLocalDraftSession(cascadeId)?.project
+    }
+
+    /**
+     * Unpairs only the currently active gateway profile.
+     * If another paired host remains, switches smoothly to it; otherwise clears state and invokes [onAllRemoved].
+     */
+    fun unpairActiveGateway(onAllRemoved: () -> Unit = {}) {
+        if (prefs.isDemoMode) {
+            stopAutoRefresh()
+            prefs.exitDemoMode()
+            cacheManager?.clearAllSessions()
+            _uiState.value = ConversationListUiState.Success(emptyList())
+            rawConversations = emptyList()
+            conversationsListETag = null
+            _syncWarningMessage.value = null
+            _selectedStatusFilter.value = StatusQuickFilter.ALL
+            _statusFilterCounts.value = StatusFilterCounts()
+            _isGroupedByWorkspace.value = false
+            _workspaceSections.value = emptyList()
+            _allWorkspaceSections.value = emptyList()
+            _collapsedFolderIds.value = emptySet()
+            _expandedOverflowFolderKeys.value = emptySet()
+            _expandedBranchParentIds.value = emptySet()
+            _searchCollapsedBranchParentIds.value = emptySet()
+            _manuallyCollapsedActionBranchParentIds.value = emptySet()
+            _selectedWorkspaceFilter.value = null
+            _workspaceFilterOptions.value = emptyList()
+            _totalVisibleCount.value = 0
+            _workspaceTotalCount.value = 0
+            lastReorderAtMs = 0L
+            _projects.value = emptyList()
+            _projectsError.value = null
+            _quotaData.value = null
+            _tokenHistory.value = null
+            com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
+            lastTokenHistoryFetchAtMs = 0L
+            lastTokenHistorySessionKey = null
+            lastModelCatalogFetchAtMs = 0L
+            lastModelCatalogBaseUrl = null
+            lastObservedAccountEmail = null
+            modelPrefsSyncJob?.cancel()
+            modelPrefsSyncJob = null
+            onAllRemoved()
+            return
+        }
+        val store = com.antigravity.mobile.data.service.GatewayProfileStore.sharedOrNull()
+        val activeId = store?.activeProfileId
+        if (store != null && activeId != null) {
+            val (_, nextActive) = store.removeProfile(activeId)
+            if (nextActive != null) {
+                com.antigravity.mobile.data.service.GatewaySwitcher.switchTo(
+                    profileId = nextActive.id,
+                    showToast = true,
+                    force = true
+                )
+                return
+            }
+            stopAutoRefresh()
+            prefs.clearActiveGatewayEndpointsOnly()
+            cacheManager?.clearAllSessions()
+            _uiState.value = ConversationListUiState.Success(emptyList())
+            rawConversations = emptyList()
+            conversationsListETag = null
+            _syncWarningMessage.value = null
+            _selectedStatusFilter.value = StatusQuickFilter.ALL
+            _statusFilterCounts.value = StatusFilterCounts()
+            _isGroupedByWorkspace.value = false
+            _workspaceSections.value = emptyList()
+            _allWorkspaceSections.value = emptyList()
+            _collapsedFolderIds.value = emptySet()
+            _expandedOverflowFolderKeys.value = emptySet()
+            _expandedBranchParentIds.value = emptySet()
+            _searchCollapsedBranchParentIds.value = emptySet()
+            _manuallyCollapsedActionBranchParentIds.value = emptySet()
+            _selectedWorkspaceFilter.value = null
+            _workspaceFilterOptions.value = emptyList()
+            _totalVisibleCount.value = 0
+            _workspaceTotalCount.value = 0
+            lastReorderAtMs = 0L
+            _projects.value = emptyList()
+            _projectsError.value = null
+            _quotaData.value = null
+            _tokenHistory.value = null
+        com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
+            lastTokenHistoryFetchAtMs = 0L
+            lastTokenHistorySessionKey = null
+            lastModelCatalogFetchAtMs = 0L
+            lastModelCatalogBaseUrl = null
+            lastObservedAccountEmail = null
+            modelPrefsSyncJob?.cancel()
+            modelPrefsSyncJob = null
+            onAllRemoved()
+            return
+        }
+        unpair(onComplete = onAllRemoved)
+    }
+
+    fun unpair(onComplete: () -> Unit = {}) {
+        val client = apiClient
+        viewModelScope.launch {
+            try {
+                withTimeoutOrNull(3000) {
+                    client.unpair()
+                }
+            } catch (e: Exception) {
+                Log.w("ConversationListVM", "Gateway unpair failed: ${e.message}")
+            }
+        }
+        stopAutoRefresh()
+        cacheManager?.clearAllSessions()
+        prefs.clear()
+        _uiState.value = ConversationListUiState.Success(emptyList())
+        rawConversations = emptyList()
+        conversationsListETag = null
+        _syncWarningMessage.value = null
+        _selectedStatusFilter.value = StatusQuickFilter.ALL
+        _statusFilterCounts.value = StatusFilterCounts()
+        _isGroupedByWorkspace.value = false
+        _workspaceSections.value = emptyList()
+        _allWorkspaceSections.value = emptyList()
+        _collapsedFolderIds.value = emptySet()
+        _expandedOverflowFolderKeys.value = emptySet()
+        _expandedBranchParentIds.value = emptySet()
+        _searchCollapsedBranchParentIds.value = emptySet()
+        _manuallyCollapsedActionBranchParentIds.value = emptySet()
+        _selectedWorkspaceFilter.value = null
+        _workspaceFilterOptions.value = emptyList()
+        _totalVisibleCount.value = 0
+        _workspaceTotalCount.value = 0
+        lastReorderAtMs = 0L
+        _projects.value = emptyList()
+        _projectsError.value = null
+        _quotaData.value = null
+        _tokenHistory.value = null
+        com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
+        lastTokenHistoryFetchAtMs = 0L
+        lastTokenHistorySessionKey = null
+        lastModelCatalogFetchAtMs = 0L
+        lastModelCatalogBaseUrl = null
+        lastObservedAccountEmail = null
+        modelPrefsSyncJob?.cancel()
+        modelPrefsSyncJob = null
+        onComplete()
+    }
+
+    fun smartProbeAndReload() {
+        viewModelScope.launch {
+            connectionManager?.probeEndpoints(prefs)
+            loadConversations()
+        }
+    }
+
+    suspend fun runLinkProbe(): List<com.antigravity.mobile.data.service.DiagnosticHopResult> {
+        return apiClient.runLinkDiagnosticProbe()
+    }
+
+    suspend fun probeUpstreamLaunchCapability(): com.antigravity.mobile.data.service.UpstreamLaunchCapability {
+        return apiClient.probeUpstreamLaunchCapability()
+    }
+
+    suspend fun launchUpstreamAndWait(
+        targetHint: String?,
+        onStatusUpdate: (String) -> Unit
+    ): com.antigravity.mobile.data.service.UpstreamLaunchOutcome {
+        return apiClient.launchUpstreamAndWait(targetHint, onStatusUpdate)
+    }
+
+    suspend fun copyFieldDiagnosticLogs(context: android.content.Context): com.antigravity.mobile.data.service.FieldLogCopyResult {
+        return com.antigravity.mobile.data.service.DiagnosticLogStore.copyFieldLogsToClipboard(
+            context = context,
+            prefs = prefs,
+            connectionManager = connectionManager,
+            apiClient = apiClient
+        )
+    }
+
+    override fun onCleared() {
+        connectionManager?.removeOnRouteChangedListener(routeChangeListener)
+        stopAutoRefresh()
+        eventsClient.close()
+        super.onCleared()
+    }
+}

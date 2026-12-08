@@ -1,0 +1,116 @@
+name: Build Unsigned IPA (iOS 17 floor)
+
+# 目标：把 Multigravity 的 iOS 18.0 地板降到 17.0，编出能装在 iOS 17 上的未签名 ipa。
+# 放到你 fork 的 .github/workflows/build-ipa-ios17.yml → Actions → Run workflow。
+#
+# 用法建议：第一次先只看 Artifacts 里的 ios17-api-scan/scan.txt（那就是要改的清单），
+# 然后按清单改代码，再跑第二次直到 archive 通过。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 产物文件名版本号
+        required: false
+        default: v1.3.2-ios17
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios17:
+    name: Build iOS 17 IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain + 目标版本审计
+        run: |
+          sw_vers || true
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$NEWEST" ]; then sudo xcode-select -s "$NEWEST/Contents/Developer" || true; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          echo "--- 现有部署目标 ---"
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" ios/Multigravity.xcodeproj/project.pbxproj
+
+      - name: 扫描 iOS 18+ 专属 API（生成清单）
+        run: |
+          set -uo pipefail
+          mkdir -p scan
+          OUT=scan/scan.txt
+          : > "$OUT"
+          for SYM in \
+            MeshGradient TabSection "Tab(" onScrollGeometryChange onGeometryChange \
+            "@Entry" TextRenderer scrollPosition scrollTargetBehavior \
+            "symbolEffect(.wiggle" "spring(size:" "windowResizability" \
+            "glassEffect" "GlassEffectContainer" "onScrollVisibilityChange" \
+            "containerConcentricRadius" "resizableSheet" ; do
+            echo "=== $SYM ===" >> "$OUT"
+            grep -rn --include="*.swift" -F "$SYM" ios/ | head -40 >> "$OUT" || true
+            echo "" >> "$OUT"
+          done
+          echo "--- 汇总计数 ---" >> "$OUT"
+          grep -rc --include="*.swift" -E "MeshGradient|onScrollGeometryChange|onGeometryChange|@Entry|TextRenderer" ios/ \
+            | awk -F: "$2>0" | sort -t: -k2 -nr >> "$OUT" || true
+          cat "$OUT"
+
+      - name: 上传扫描清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios17-api-scan
+          path: scan/scan.txt
+          if-no-files-found: warn
+
+      - name: 降部署目标到 17.0
+        run: |
+          set -euo pipefail
+          perl -pi -e "s/IPHONEOS_DEPLOYMENT_TARGET = 18\.0;/IPHONEOS_DEPLOYMENT_TARGET = 17.0;/g" \
+            ios/Multigravity.xcodeproj/project.pbxproj
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" ios/Multigravity.xcodeproj/project.pbxproj
+
+      - name: Archive（未签名，target 17.0）
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/Multigravity.xcodeproj \
+            -scheme Multigravity \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -archivePath "$RUNNER_TEMP/Multigravity.xcarchive" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean archive
+
+      - name: 组包并校验 MinimumOSVersion
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Multigravity.xcarchive/Products/Applications/Multigravity.app"
+          test -d "$APP"
+          STAGE="$RUNNER_TEMP/stage"
+          rm -rf "$STAGE"; mkdir -p "$STAGE/Payload" "$GITHUB_WORKSPACE/dist"
+          cp -a "$APP" "$STAGE/Payload/Multigravity.app"
+          find "$STAGE/Payload/Multigravity.app" \( -name _CodeSignature -o -name "*.mobileprovision" \) -exec rm -rf {} +
+          OUT="$GITHUB_WORKSPACE/dist/Multigravity-${VERSION_TAG}-unsigned.ipa"
+          ( cd "$STAGE" && zip -qr -y -9 "$OUT" Payload )
+          echo "--- MinimumOSVersion 必须是 17.0，否则 iPhone 上装不上 ---"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$STAGE/Payload/Multigravity.app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$STAGE/Payload/Multigravity.app/Info.plist"
+          if [ -d "$STAGE/Payload/Multigravity.app/PlugIns/ActivityExtension.appex" ]; then
+            /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$STAGE/Payload/Multigravity.app/PlugIns/ActivityExtension.appex/Info.plist"
+          fi
+          unzip -tq "$OUT"; ls -lh "$OUT"; shasum -a 256 "$OUT"
+
+      - name: 上传 ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios17-ipa
+          path: dist/*.ipa
+          if-no-files-found: error

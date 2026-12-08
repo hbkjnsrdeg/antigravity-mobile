@@ -1,0 +1,125 @@
+package com.antigravity.mobile.data.service
+
+import com.antigravity.mobile.ui.components.resolveExportFileName
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import java.io.File
+import org.junit.Test
+
+class DocumentCacheManagerTest {
+
+    @Test
+    fun parenthesizedLinkTitleDoesNotCorruptHtmlExtension() {
+        val uri = "file:///Users/hal9000/.gemini/antigravity/brain/88bda5f3-3db3-4565-a88a-01870a1e76a4/relay_pool_dashboard.html"
+        val linkLabel = "打开 Multigravity 全球中继节点总体面板 (relay_pool_dashboard.html)"
+
+        val cachedName = DocumentCacheManager.buildCacheFileName(uri, linkLabel, "88bda5f3-3db3-4565-a88a-01870a1e76a4")
+        assertTrue("Expected .html extension, got: $cachedName", cachedName.endsWith(".html"))
+        assertFalse("Must not end with .html)", cachedName.endsWith(".html)"))
+        assertEquals("html", File(cachedName).extension.lowercase())
+        assertTrue("Expected real base name from URI, got: $cachedName", cachedName.startsWith("relay_pool_dashboard_"))
+    }
+
+    @Test
+    fun fullWidthParenthesizedOrDottedTitlesPreserveRealDocumentExtension() {
+        val pdfUri = "file:///tmp/macro_report.pdf"
+        val pdfName = DocumentCacheManager.buildCacheFileName(pdfUri, "2026.11.26 宏观报告（macro_report.pdf）")
+        assertEquals("pdf", File(pdfName).extension.lowercase())
+
+        val htmlUri = "https://gw.example.com/api/v1/files/raw?uri=%2FUsers%2Ftest%2Fdashboard.html&cascade_id=abc"
+        val htmlName = DocumentCacheManager.buildCacheFileName(htmlUri, "v1.7 实时看板", "abc")
+        assertEquals("html", File(htmlName).extension.lowercase())
+        assertTrue(htmlName.startsWith("dashboard_"))
+    }
+
+    @Test
+    fun fallsBackToFileNameExtensionWhenUriHasNoExtension() {
+        val uri = "https://example.com/download?id=42"
+        val name = DocumentCacheManager.buildCacheFileName(uri, "quarterly_report.pdf")
+        assertEquals("pdf", File(name).extension.lowercase())
+        assertTrue(name.startsWith("quarterly_report_"))
+    }
+
+    @Test
+    fun fileIconResolverUnwrapsGatewayRawUriAndValidatesExtensions() {
+        val rawUrl = "https://gw.example.com/api/v1/files/raw?uri=%2FUsers%2Ftest%2Frelay_pool_dashboard.html&cascade_id=abc"
+        assertEquals("relay_pool_dashboard.html", FileIconResolver.extractFileNameFromUri(rawUrl))
+        assertEquals("html", FileIconResolver.extractSafeExtension(rawUrl))
+        assertTrue(FileIconResolver.isPreviewableDocument(rawUrl))
+        assertTrue(FileIconResolver.isAccessibleDocument(rawUrl))
+
+        assertEquals("", FileIconResolver.extractSafeExtension("打开面板 (relay_pool_dashboard.html)"))
+        assertEquals("", FileIconResolver.extractSafeExtension("2026.11.26 报告"))
+        assertEquals("html", FileIconResolver.extractSafeExtension("file:///tmp/c++.html#top"))
+        assertEquals("c++.html", FileIconResolver.extractFileNameFromUri("file:///tmp/c++.html#top"))
+    }
+
+    @Test
+    fun resolveExportFileNamePreservesRealExtensionForDescriptiveTitles() {
+        val cached = File("/tmp/relay_pool_dashboard_b3eb8699.html")
+        val exported = resolveExportFileName("打开 Multigravity 全球中继节点总体面板 (relay_pool_dashboard.html)", cached)
+        assertTrue("Expected exported filename to end with .html, got: $exported", exported.endsWith(".html"))
+
+        val plain = resolveExportFileName("relay_pool_dashboard.html", cached)
+        assertEquals("relay_pool_dashboard.html", plain)
+    }
+
+    @Test
+    fun sameFilenameInDifferentDirectoriesProducesDistinctCacheNames() {
+        val dir1 = DocumentCacheManager.buildCacheFileName(
+            "file:///Users/ak/ep1_v1/pasteplus-autocam.mp4",
+            "pasteplus-autocam.mp4",
+            "casc-1"
+        )
+        val dir2 = DocumentCacheManager.buildCacheFileName(
+            "file:///Users/ak/ep1_v2/pasteplus-autocam.mp4",
+            "pasteplus-autocam.mp4",
+            "casc-1"
+        )
+        assertFalse("Different directories must not collide: $dir1 vs $dir2", dir1 == dir2)
+        assertTrue(dir1.endsWith(".mp4"))
+        assertTrue(dir2.endsWith(".mp4"))
+    }
+
+    @Test
+    fun relativePathsStayIsolatedAcrossConversationsAndExplicitAbsoluteClassificationMatches() {
+        val c1 = DocumentCacheManager.buildCacheFileName("out/pasteplus-autocam.mp4", "pasteplus-autocam.mp4", "casc-a")
+        val c2 = DocumentCacheManager.buildCacheFileName("out/pasteplus-autocam.mp4", "pasteplus-autocam.mp4", "casc-b")
+        assertFalse("Relative path must not collide across conversations", c1 == c2)
+
+        assertTrue(DocumentCacheManager.isExplicitAbsoluteFileUri("file:///Users/ak/dir/video.mp4"))
+        assertTrue(DocumentCacheManager.isExplicitAbsoluteFileUri("/Users/ak/dir/video.mp4"))
+        assertTrue(DocumentCacheManager.isExplicitAbsoluteFileUri("~/Desktop/video.mp4"))
+        assertTrue(DocumentCacheManager.isExplicitAbsoluteFileUri("file:///C:/Users/ak/video.mp4"))
+        assertTrue(DocumentCacheManager.isExplicitAbsoluteFileUri("https://example.com/video.mp4"))
+        assertTrue(DocumentCacheManager.isExplicitAbsoluteFileUri("https://gw.example.com/api/v1/files/raw?uri=%2FUsers%2Fak%2Fvideo.mp4"))
+
+        assertFalse(DocumentCacheManager.isExplicitAbsoluteFileUri("pasteplus-autocam.mp4"))
+        assertFalse(DocumentCacheManager.isExplicitAbsoluteFileUri("output/pasteplus-autocam.mp4"))
+        assertFalse(DocumentCacheManager.isExplicitAbsoluteFileUri("/AGENTS.md"))
+        assertFalse(DocumentCacheManager.isExplicitAbsoluteFileUri("file:///AGENTS.md"))
+        assertFalse(DocumentCacheManager.isExplicitAbsoluteFileUri("https://gw.example.com/api/v1/files/raw?uri=output%2Fvideo.mp4"))
+    }
+
+    @Test
+    fun etagSidecarRoundtripAndClear() {
+        val dir = kotlin.io.path.createTempDirectory("doc-cache-etag-test").toFile()
+        try {
+            val cached = File(dir, "pasteplus-autocam_deadbeef.mp4")
+            cached.writeBytes(byteArrayOf(1, 2, 3, 4))
+            assertEquals(null, DocumentCacheManager.readETagFromSidecar(cached))
+
+            DocumentCacheManager.writeETagToSidecar(cached, "\"abc123-4\"")
+            assertEquals("\"abc123-4\"", DocumentCacheManager.readETagFromSidecar(cached))
+
+            DocumentCacheManager.writeETagToSidecar(cached, "\"def456-8\"")
+            assertEquals("\"def456-8\"", DocumentCacheManager.readETagFromSidecar(cached))
+
+            DocumentCacheManager.writeETagToSidecar(cached, null)
+            assertEquals(null, DocumentCacheManager.readETagFromSidecar(cached))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}

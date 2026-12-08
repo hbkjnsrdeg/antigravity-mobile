@@ -1,0 +1,1073 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"antigravity-mobile/internal/i18n"
+)
+
+var permissionConfigMu sync.Mutex
+
+// PermissionState represents the resolved permission preset and raw Antigravity userSettings flags.
+type PermissionState struct {
+	OK                     bool   `json:"ok"`
+	Preset                 string `json:"preset"`         // legacy 3-tier compat for shipped clients: "strict" | "sandbox" | "auto"
+	Mode                   string `json:"mode,omitempty"` // exact 4-tier upstream mode: "strict" | "default" | "auto" | "turbo"
+	Label                  string `json:"label"`
+	IsUnlocked             bool   `json:"isUnlocked"`
+	PermissionPreset       string `json:"permissionPreset"`
+	AutoExecutionPolicy    string `json:"autoExecutionPolicy"`
+	NonWorkspaceFilePolicy string `json:"nonWorkspaceFileAccessPolicy"`
+	EnableTerminalSandbox  bool   `json:"enableTerminalSandbox"`
+	Source                 string `json:"source"`
+	GlobalMode             string `json:"globalMode,omitempty"`
+	GlobalLabel            string `json:"globalLabel,omitempty"`
+	CascadeID              string `json:"cascadeId,omitempty"`
+	CascadeMode            string `json:"cascadeMode,omitempty"`
+	IsCascadeOverride      bool   `json:"isCascadeOverride,omitempty"`
+}
+
+// upstreamCascadePermPresets is a read-only observation cache mirroring Antigravity Desktop's
+// ConversationAnnotations.permissionPreset (never an independent source of truth).
+var (
+	cascadePermMu              sync.RWMutex
+	upstreamCascadePermPresets = make(map[string]string)
+)
+
+// parseCascadePermissionMode validates per-conversation permission mode values strictly.
+// Returns (canonicalMode, isInherit, ok). Unrecognized inputs return ok=false (fail-closed).
+func parseCascadePermissionMode(raw string) (string, bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "inherit", "global", "unspecified", "agent_permission_preset_unspecified":
+		return "", true, true
+	case "strict", "request_review", "agent_permission_preset_request_review":
+		return "strict", false, true
+	case "default", "sandbox", "agent_permission_preset_default":
+		return "default", false, true
+	case "auto", "smart_auto", "auto_sandbox", "agent_permission_preset_auto":
+		return "auto", false, true
+	case "turbo", "agent_permission_preset_turbo":
+		return "turbo", false, true
+	default:
+		return "", false, false
+	}
+}
+
+func normalizeCascadePermissionMode(raw string) string {
+	mode, _, ok := parseCascadePermissionMode(raw)
+	if !ok {
+		return ""
+	}
+	return mode
+}
+
+func upstreamPresetForCanonicalMode(mode string) string {
+	switch normalizeCascadePermissionMode(mode) {
+	case "turbo":
+		return "AGENT_PERMISSION_PRESET_TURBO"
+	case "auto":
+		return "AGENT_PERMISSION_PRESET_AUTO"
+	case "default":
+		return "AGENT_PERMISSION_PRESET_DEFAULT"
+	case "strict":
+		return "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+	default:
+		return "AGENT_PERMISSION_PRESET_UNSPECIFIED"
+	}
+}
+
+// ObserveUpstreamCascadePermissionPreset mirrors the per-conversation permissionPreset observed from
+// Antigravity Desktop's trajectory annotations. Passing "" or UNSPECIFIED clears any stale cache entry.
+func ObserveUpstreamCascadePermissionPreset(cascadeID, rawPreset string) {
+	if cascadeID == "" {
+		return
+	}
+	norm := normalizeCascadePermissionMode(rawPreset)
+	cascadePermMu.Lock()
+	defer cascadePermMu.Unlock()
+	if norm == "" {
+		delete(upstreamCascadePermPresets, cascadeID)
+		return
+	}
+	if len(upstreamCascadePermPresets) > maxMetadataMapSize {
+		count := 0
+		for k := range upstreamCascadePermPresets {
+			delete(upstreamCascadePermPresets, k)
+			count++
+			if count >= maxMetadataMapSize/2 {
+				break
+			}
+		}
+	}
+	upstreamCascadePermPresets[cascadeID] = norm
+}
+
+func buildPermissionStateFromMode(mode, source string) PermissionState {
+	target := upstreamPresetForCanonicalMode(mode)
+	label, upPreset, execPolicy, filePolicy, sandbox := permissionPresetProfile(target)
+	canonical, resolvedMode, _, unlocked := classifyPermissionPreset(upPreset, execPolicy, filePolicy)
+	return PermissionState{
+		OK:                     true,
+		Preset:                 canonical,
+		Mode:                   resolvedMode,
+		Label:                  label,
+		IsUnlocked:             unlocked,
+		PermissionPreset:       upPreset,
+		AutoExecutionPolicy:    execPolicy,
+		NonWorkspaceFilePolicy: filePolicy,
+		EnableTerminalSandbox:  sandbox,
+		Source:                 source,
+	}
+}
+
+// stripPermissionFieldsFromCascadeConfig removes stale per-turn toolConfig permission/runCommand
+// overrides and server-expanded declarativeMixinConfig snapshots from cached or historical
+// cascadeConfigs so Antigravity language_server always resolves authoritative permissions from
+// ConversationAnnotations.permission_preset -> global settings and re-derives Plan & Execute
+// components from the current turn's model + customAgentSpec.
+func stripPermissionFieldsFromCascadeConfig(cfgObj interface{}) interface{} {
+	cleaned, _ := stripCascadeConfigServerSnapshots(cfgObj)
+	return cleaned
+}
+
+func stripCascadeConfigServerSnapshots(cfgObj interface{}) (interface{}, bool) {
+	cfgMap, ok := cfgObj.(map[string]interface{})
+	if !ok || cfgMap == nil {
+		return cfgObj, false
+	}
+	pCfg, ok := cfgMap["plannerConfig"].(map[string]interface{})
+	if !ok || pCfg == nil {
+		return cfgObj, false
+	}
+	changed := false
+	if _, hasMixin := pCfg["declarativeMixinConfig"]; hasMixin {
+		delete(pCfg, "declarativeMixinConfig")
+		changed = true
+	}
+	if toolCfg, ok := pCfg["toolConfig"].(map[string]interface{}); ok && toolCfg != nil {
+		if _, exists := toolCfg["permissionConfig"]; exists {
+			delete(toolCfg, "permissionConfig")
+			changed = true
+		}
+		if _, exists := toolCfg["runCommand"]; exists {
+			delete(toolCfg, "runCommand")
+			changed = true
+		}
+		if len(toolCfg) == 0 && changed {
+			delete(pCfg, "toolConfig")
+		}
+	}
+	return cfgObj, changed
+}
+
+// cascadeConfigHasPlanExecuteMixin reports whether a historical cascadeConfig carries
+// server-expanded Plan & Execute tools/hooks/prompt sections in plannerConfig.declarativeMixinConfig.
+func cascadeConfigHasPlanExecuteMixin(cfgObj interface{}) bool {
+	cfgMap, ok := cfgObj.(map[string]interface{})
+	if !ok || cfgMap == nil {
+		return false
+	}
+	pCfg, ok := cfgMap["plannerConfig"].(map[string]interface{})
+	if !ok || pCfg == nil {
+		return false
+	}
+	mixin, ok := pCfg["declarativeMixinConfig"].(map[string]interface{})
+	if !ok || mixin == nil {
+		return false
+	}
+	matchList := func(key string, needles ...string) bool {
+		rawList, ok := mixin[key].([]interface{})
+		if !ok {
+			return false
+		}
+		for _, item := range rawList {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			lower := strings.ToLower(strings.TrimSpace(s))
+			for _, needle := range needles {
+				if lower == needle {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return matchList("tools", "enter_plan_mode", "exit_plan_mode") ||
+		matchList("preInvocationHooks", "plan_mode_review") ||
+		matchList("preToolHooks", "plan_mode_gate") ||
+		matchList("promptSections", "plan_execute_protocol")
+}
+
+func stripPermissionFieldsFromCascadeConfigBytes(raw json.RawMessage) json.RawMessage {
+	if len(raw) <= 2 {
+		return raw
+	}
+	var cfgObj interface{}
+	if err := json.Unmarshal(raw, &cfgObj); err != nil {
+		return raw
+	}
+	cleaned, changed := stripCascadeConfigServerSnapshots(cfgObj)
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(cleaned)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func stripCachedCascadePermissionConfig(cascadeID string) {
+	if cascadeID == "" {
+		return
+	}
+	defaultTrajCache.cascadeConfigsMu.Lock()
+	if defaultTrajCache.cascadeConfigs != nil {
+		if existingCfg := defaultTrajCache.cascadeConfigs[cascadeID]; len(existingCfg) > 2 {
+			defaultTrajCache.cascadeConfigs[cascadeID] = stripPermissionFieldsFromCascadeConfigBytes(existingCfg)
+		}
+	}
+	defaultTrajCache.cascadeConfigsMu.Unlock()
+}
+
+func resolveLocalGeminiConfigPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini", "config", "config.json")
+}
+
+func permissionPresetProfile(preset string) (label, upPreset, execPolicy, filePolicy string, sandbox bool) {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "sandbox", "default", "agent_permission_preset_default":
+		return "离席沙箱放行", "AGENT_PERMISSION_PRESET_DEFAULT", "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO", "FILE_ACCESS_POLICY_ASK", true
+	case "smart_auto", "auto_sandbox", "agent_permission_preset_auto":
+		// Antigravity Auto preset: terminal sandbox stays ON, outside-project reads auto-approved (2.35+), sensitive dirs protected.
+		return "智能自动 (沙箱)", "AGENT_PERMISSION_PRESET_AUTO", "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO", "FILE_ACCESS_POLICY_ASK", true
+	case "auto", "turbo", "agent_permission_preset_turbo":
+		return "全自动 (Turbo)", "AGENT_PERMISSION_PRESET_TURBO", "CASCADE_COMMANDS_AUTO_EXECUTION_TURBO", "FILE_ACCESS_POLICY_ALLOW", false
+	default:
+		return "严格审批", "AGENT_PERMISSION_PRESET_REQUEST_REVIEW", "CASCADE_COMMANDS_AUTO_EXECUTION_OFF", "FILE_ACCESS_POLICY_ASK", true
+	}
+}
+
+func classifyPermissionPreset(upPreset, execPolicy, filePolicy string) (preset, mode, label string, unlocked bool) {
+	p := strings.ToUpper(strings.TrimSpace(upPreset))
+	e := strings.ToUpper(strings.TrimSpace(execPolicy))
+	f := strings.ToUpper(strings.TrimSpace(filePolicy))
+	switch p {
+	case "AGENT_PERMISSION_PRESET_TURBO":
+		return "auto", "turbo", "全自动 (Turbo)", true
+	case "AGENT_PERMISSION_PRESET_AUTO":
+		return "auto", "auto", "智能自动 (沙箱)", true
+	case "AGENT_PERMISSION_PRESET_DEFAULT":
+		return "sandbox", "default", "离席沙箱放行", true
+	case "AGENT_PERMISSION_PRESET_REQUEST_REVIEW":
+		return "strict", "strict", "严格审批", false
+	}
+	if e == "CASCADE_COMMANDS_AUTO_EXECUTION_TURBO" || f == "FILE_ACCESS_POLICY_ALLOW" {
+		return "auto", "turbo", "全自动 (Turbo)", true
+	}
+	if e == "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO" {
+		return "sandbox", "default", "离席沙箱放行", true
+	}
+	return "strict", "strict", "严格审批", false
+}
+
+func defaultSandboxForUpstreamPreset(upPreset string) (bool, bool) {
+	switch strings.ToUpper(strings.TrimSpace(upPreset)) {
+	case "AGENT_PERMISSION_PRESET_TURBO":
+		return false, true
+	case "AGENT_PERMISSION_PRESET_AUTO", "AGENT_PERMISSION_PRESET_DEFAULT", "AGENT_PERMISSION_PRESET_REQUEST_REVIEW":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func readLocalPermissionState() PermissionState {
+	state := PermissionState{
+		OK:                     true,
+		Preset:                 "strict",
+		Mode:                   "strict",
+		Label:                  "严格审批",
+		IsUnlocked:             false,
+		PermissionPreset:       "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+		AutoExecutionPolicy:    "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
+		NonWorkspaceFilePolicy: "FILE_ACCESS_POLICY_ASK",
+		EnableTerminalSandbox:  true,
+		Source:                 "local",
+	}
+
+	cfgPath := resolveLocalGeminiConfigPath()
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return state
+	}
+	var doc map[string]interface{}
+	if json.Unmarshal(raw, &doc) != nil {
+		return state
+	}
+	us, ok := doc["userSettings"].(map[string]interface{})
+	if !ok {
+		return state
+	}
+	if v, ok := us["permissionPreset"].(string); ok && v != "" {
+		state.PermissionPreset = v
+	}
+	if v, ok := us["autoExecutionPolicy"].(string); ok && v != "" {
+		state.AutoExecutionPolicy = v
+	}
+	if v, ok := us["nonWorkspaceFileAccessPolicy"].(string); ok && v != "" {
+		state.NonWorkspaceFilePolicy = v
+	}
+	if v, ok := us["enableTerminalSandbox"].(bool); ok {
+		state.EnableTerminalSandbox = v
+	} else if defSandbox, ok := defaultSandboxForUpstreamPreset(state.PermissionPreset); ok {
+		state.EnableTerminalSandbox = defSandbox
+	}
+	state.Preset, state.Mode, state.Label, state.IsUnlocked = classifyPermissionPreset(
+		state.PermissionPreset,
+		state.AutoExecutionPolicy,
+		state.NonWorkspaceFilePolicy,
+	)
+	return state
+}
+
+func writeLocalPermissionPreset(preset string) (PermissionState, error) {
+	permissionConfigMu.Lock()
+	defer permissionConfigMu.Unlock()
+
+	label, upPreset, execPolicy, filePolicy, sandbox := permissionPresetProfile(preset)
+	cfgPath := resolveLocalGeminiConfigPath()
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return PermissionState{}, err
+	}
+
+	doc := make(map[string]interface{})
+	if raw, err := os.ReadFile(cfgPath); err == nil && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	us, _ := doc["userSettings"].(map[string]interface{})
+	if us == nil {
+		us = make(map[string]interface{})
+	}
+	us["permissionPreset"] = upPreset
+	us["autoExecutionPolicy"] = execPolicy
+	us["nonWorkspaceFileAccessPolicy"] = filePolicy
+	us["enableTerminalSandbox"] = sandbox
+	doc["userSettings"] = us
+
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return PermissionState{}, err
+	}
+	tmp := cfgPath + ".tmp"
+	if err := os.WriteFile(tmp, append(encoded, '\n'), 0o600); err != nil {
+		return PermissionState{}, err
+	}
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		return PermissionState{}, err
+	}
+
+	canonical, mode, _, unlocked := classifyPermissionPreset(upPreset, execPolicy, filePolicy)
+	return PermissionState{
+		OK:                     true,
+		Preset:                 canonical,
+		Mode:                   mode,
+		Label:                  label,
+		IsUnlocked:             unlocked,
+		PermissionPreset:       upPreset,
+		AutoExecutionPolicy:    execPolicy,
+		NonWorkspaceFilePolicy: filePolicy,
+		EnableTerminalSandbox:  sandbox,
+		Source:                 "local",
+	}, nil
+}
+
+func (p *Proxy) resolveGlobalPermissionState(ctx context.Context) PermissionState {
+	state := readLocalPermissionState()
+	if port, _ := p.ActiveUpstream(); port > 0 {
+		rpcCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		body, status, err := p.callUpstreamRPC(rpcCtx, "GetPermissionSettings", map[string]interface{}{})
+		cancel()
+		if err == nil && status == http.StatusOK && len(body) > 2 {
+			var up struct {
+				GlobalPreset string `json:"globalPreset"`
+				Settings     *struct {
+					PermissionPreset       string `json:"permissionPreset"`
+					AutoExecutionPolicy    string `json:"autoExecutionPolicy"`
+					NonWorkspaceFilePolicy string `json:"nonWorkspaceFileAccessPolicy"`
+					EnableTerminalSandbox  *bool  `json:"enableTerminalSandbox"`
+				} `json:"settings"`
+			}
+			if json.Unmarshal(body, &up) == nil {
+				if up.Settings != nil && up.Settings.PermissionPreset != "" {
+					state.PermissionPreset = up.Settings.PermissionPreset
+					state.AutoExecutionPolicy = firstNonEmpty(up.Settings.AutoExecutionPolicy, state.AutoExecutionPolicy)
+					state.NonWorkspaceFilePolicy = firstNonEmpty(up.Settings.NonWorkspaceFilePolicy, state.NonWorkspaceFilePolicy)
+					if up.Settings.EnableTerminalSandbox != nil {
+						state.EnableTerminalSandbox = *up.Settings.EnableTerminalSandbox
+					} else if defSandbox, ok := defaultSandboxForUpstreamPreset(state.PermissionPreset); ok {
+						state.EnableTerminalSandbox = defSandbox
+					}
+					state.Preset, state.Mode, state.Label, state.IsUnlocked = classifyPermissionPreset(
+						state.PermissionPreset, state.AutoExecutionPolicy, state.NonWorkspaceFilePolicy,
+					)
+					state.Source = "upstream+local"
+				} else if gp := strings.TrimSpace(up.GlobalPreset); gp != "" && !strings.EqualFold(gp, "AGENT_PERMISSION_PRESET_UNSPECIFIED") {
+					label, upPreset, execPolicy, filePolicy, sandbox := permissionPresetProfile(gp)
+					canonical, mode, _, unlocked := classifyPermissionPreset(upPreset, execPolicy, filePolicy)
+					state.Preset = canonical
+					state.Mode = mode
+					state.Label = label
+					state.IsUnlocked = unlocked
+					state.PermissionPreset = upPreset
+					state.AutoExecutionPolicy = execPolicy
+					state.NonWorkspaceFilePolicy = filePolicy
+					state.EnableTerminalSandbox = sandbox
+					state.Source = "upstream+local"
+				}
+			}
+		}
+	}
+	state.GlobalMode = state.Mode
+	state.GlobalLabel = state.Label
+	return state
+}
+
+// resolveDesktopCascadePermissionMode reads the authoritative per-conversation permission_preset
+// directly from Antigravity Desktop (upstream trajectory summary annotations first, disk .pbtxt fallback).
+// Returns "" when the conversation inherits the global default.
+func (p *Proxy) resolveDesktopCascadePermissionMode(ctx context.Context, cascadeID string) string {
+	if cascadeID == "" || !cascadeIDRe.MatchString(cascadeID) {
+		return ""
+	}
+	if port, token := p.ActiveUpstream(); port > 0 {
+		listCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		snap, err := p.fetchAllTrajectoriesRaw(listCtx, port, token)
+		cancel()
+		if err == nil && len(snap) > 2 {
+			var parsed struct {
+				TrajectorySummaries map[string]struct {
+					Annotations *struct {
+						PermissionPreset string `json:"permissionPreset"`
+					} `json:"annotations"`
+				} `json:"trajectorySummaries"`
+			}
+			if json.Unmarshal(snap, &parsed) == nil && parsed.TrajectorySummaries != nil {
+				if summary, found := parsed.TrajectorySummaries[cascadeID]; found {
+					raw := ""
+					if summary.Annotations != nil {
+						raw = strings.TrimSpace(summary.Annotations.PermissionPreset)
+					}
+					ObserveUpstreamCascadePermissionPreset(cascadeID, raw)
+					return normalizeCascadePermissionMode(raw)
+				}
+			}
+		}
+	}
+	diskPreset := readAnnotationPermissionPreset(cascadeID)
+	ObserveUpstreamCascadePermissionPreset(cascadeID, diskPreset)
+	return normalizeCascadePermissionMode(diskPreset)
+}
+
+func (p *Proxy) buildCascadePermissionResponse(ctx context.Context, cascadeID string) PermissionState {
+	globalState := p.resolveGlobalPermissionState(ctx)
+	overrideMode := p.resolveDesktopCascadePermissionMode(ctx, cascadeID)
+	if overrideMode != "" {
+		eff := buildPermissionStateFromMode(overrideMode, "desktop")
+		eff.GlobalMode = globalState.Mode
+		eff.GlobalLabel = globalState.Label
+		eff.CascadeID = cascadeID
+		eff.CascadeMode = overrideMode
+		eff.IsCascadeOverride = true
+		return eff
+	}
+	globalState.CascadeID = cascadeID
+	globalState.CascadeMode = ""
+	globalState.IsCascadeOverride = false
+	return globalState
+}
+
+// HandleCascadePermissions gets or updates a single conversation's permission_preset directly in
+// Antigravity Desktop (ConversationAnnotations.permissionPreset). This is intentionally a dedicated
+// route separate from /gateway/permissions so older gateways return 404 instead of mutating global settings,
+// and multi-node Hubs route strictly to the owning node by cascadeId.
+func (p *Proxy) HandleCascadePermissions(w http.ResponseWriter, r *http.Request) {
+	uiLang := resolveRequestUILang(r)
+	if r.Method == http.MethodGet {
+		cid := strings.TrimSpace(r.URL.Query().Get("cascadeId"))
+		if cid == "" || !cascadeIDRe.MatchString(cid) {
+			writeRPCError(w, http.StatusBadRequest, "invalid cascadeId")
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, p.buildCascadePermissionResponse(r.Context(), cid))
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		CascadeID string `json:"cascadeId"`
+		Mode      string `json:"mode"`
+		Preset    string `json:"preset"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeRPCError(w, http.StatusBadRequest, i18n.T5For(uiLang, "无效的请求体", "無效的請求內容", "Invalid request body", "リクエストボディが無効です", "Geçersiz istek gövdesi"))
+		return
+	}
+
+	cid := strings.TrimSpace(req.CascadeID)
+	if cid == "" || !cascadeIDRe.MatchString(cid) {
+		writeRPCError(w, http.StatusBadRequest, "invalid cascadeId")
+		return
+	}
+
+	rawTarget := strings.TrimSpace(req.Mode)
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.Preset)
+	}
+	normMode, isInherit, ok := parseCascadePermissionMode(rawTarget)
+	if !ok {
+		writeRPCError(w, http.StatusBadRequest, i18n.T5For(
+			uiLang,
+			"无效的权限模式: "+rawTarget,
+			"無效的權限模式: "+rawTarget,
+			"Invalid permission mode: "+rawTarget,
+			"無効な権限モード: "+rawTarget,
+			"Geçersiz izin modu: "+rawTarget,
+		))
+		return
+	}
+
+	port, _ := p.ActiveUpstream()
+	if port <= 0 {
+		writeRPCError(w, http.StatusServiceUnavailable, i18n.T5For(
+			uiLang,
+			"电脑端 Antigravity 未连接，无法同步单会话权限",
+			"電腦端 Antigravity 未連線，無法同步單對話權限",
+			"Desktop Antigravity is offline; cannot sync per-conversation permissions",
+			"デスクトップの Antigravity が未接続のため、会話ごとの権限を同期できません",
+			"Masaüstü Antigravity çevrimdışı; sohbet başına izinler senkronize edilemiyor",
+		))
+		return
+	}
+
+	upPreset := upstreamPresetForCanonicalMode(normMode)
+	if isInherit {
+		upPreset = "AGENT_PERMISSION_PRESET_UNSPECIFIED"
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	rawBody, status, rpcErr := p.callUpstreamRPC(ctx, "UpdateConversationAnnotations", map[string]interface{}{
+		"cascadeIds":       []string{cid},
+		"mergeAnnotations": true,
+		"annotations": map[string]interface{}{
+			"permissionPreset": upPreset,
+		},
+	})
+	cancel()
+
+	if rpcErr != nil {
+		writeRPCError(w, http.StatusBadGateway, fmt.Sprintf("upstream UpdateConversationAnnotations failed: %v", rpcErr))
+		return
+	}
+	if status >= 400 {
+		detail := strings.TrimSpace(string(rawBody))
+		if rDetail := []rune(detail); len(rDetail) > 240 {
+			detail = string(rDetail[:240])
+		}
+		if detail == "" {
+			detail = fmt.Sprintf("upstream returned HTTP %d", status)
+		}
+		writeRPCError(w, status, detail)
+		return
+	}
+
+	// Mirror into Desktop's .pbtxt annotation file & clear stale cached toolConfigs.
+	writeAnnotationPermissionPreset(cid, upPreset)
+	ObserveUpstreamCascadePermissionPreset(cid, upPreset)
+	stripCachedCascadePermissionConfig(cid)
+	ClearTrajectoryCache(cid)
+	p.invalidateAllTrajectories()
+	p.SuppressDesktopFocus(AntiReflectionDuration)
+	p.notifyStreamTouch(cid)
+
+	globalState := p.resolveGlobalPermissionState(r.Context())
+	if isInherit || normMode == "" {
+		globalState.CascadeID = cid
+		globalState.CascadeMode = ""
+		globalState.IsCascadeOverride = false
+		writeJSONStatus(w, http.StatusOK, globalState)
+		return
+	}
+
+	eff := buildPermissionStateFromMode(normMode, "desktop")
+	eff.GlobalMode = globalState.Mode
+	eff.GlobalLabel = globalState.Label
+	eff.CascadeID = cid
+	eff.CascadeMode = normMode
+	eff.IsCascadeOverride = true
+	writeJSONStatus(w, http.StatusOK, eff)
+}
+
+// HandlePermissions gets or updates Antigravity's global default permission settings.
+// Per-conversation overrides are served exclusively via /gateway/cascade/permissions.
+func (p *Proxy) HandlePermissions(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		globalState := p.resolveGlobalPermissionState(r.Context())
+		if qCascadeID := strings.TrimSpace(r.URL.Query().Get("cascadeId")); qCascadeID != "" && cascadeIDRe.MatchString(qCascadeID) {
+			writeJSONStatus(w, http.StatusOK, p.buildCascadePermissionResponse(r.Context(), qCascadeID))
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, globalState)
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Preset    string `json:"preset"`
+		Mode      string `json:"mode"`
+		CascadeID string `json:"cascadeId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeRPCError(w, http.StatusBadRequest, "无效的请求体")
+		return
+	}
+
+	if strings.TrimSpace(req.CascadeID) != "" {
+		writeRPCError(w, http.StatusBadRequest, "per-conversation permissions must use /gateway/cascade/permissions")
+		return
+	}
+
+	target := strings.TrimSpace(req.Preset)
+	if m := strings.ToLower(strings.TrimSpace(req.Mode)); m != "" {
+		switch m {
+		case "auto":
+			target = "agent_permission_preset_auto"
+		case "turbo":
+			target = "agent_permission_preset_turbo"
+		case "default", "sandbox":
+			target = "agent_permission_preset_default"
+		case "strict", "request_review":
+			target = "agent_permission_preset_request_review"
+		default:
+			target = m
+		}
+	}
+	label, upPreset, execPolicy, filePolicy, sandbox := permissionPresetProfile(target)
+	canonical, resolvedMode, _, unlocked := classifyPermissionPreset(upPreset, execPolicy, filePolicy)
+
+	// Antigravity 2.37.0 parity: check enterprise admin controls and validate with upstream BEFORE
+	// mutating local ~/.gemini/config/config.json so org-blocked permission escalations never persist.
+	if port, _ := p.ActiveUpstream(); port > 0 {
+		admin := p.fetchAdminControls(r.Context())
+		if admin.Applicable {
+			if admin.PermissionPresetLocked {
+				writeRPCError(w, http.StatusForbidden, "permission preset is locked by organization administrator")
+				return
+			}
+			if maxRank := permissionPresetRank(admin.MaxPermissionPreset); maxRank >= 0 {
+				if reqRank := permissionPresetRank(resolvedMode); reqRank > maxRank {
+					writeRPCError(w, http.StatusForbidden, fmt.Sprintf("permission preset %q exceeds organization maximum (%s)", resolvedMode, admin.MaxPermissionPreset))
+					return
+				}
+			}
+		}
+
+		// Antigravity 2.35+ UpdatePermissionSettingsRequest uses top-level "preset".
+		ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+		upBody, status, rpcErr := p.callUpstreamRPC(ctx, "UpdatePermissionSettings", map[string]interface{}{
+			"preset": upPreset,
+		})
+		cancel()
+		upstreamOK := rpcErr == nil && status == http.StatusOK
+		if !upstreamOK && rpcErr == nil && (status == http.StatusForbidden || status == http.StatusUnauthorized) {
+			writeRPCError(w, status, extractConnectErrorMessage(upBody, "permission change blocked by policy"))
+			return
+		}
+		if !upstreamOK {
+			// Legacy fallback for older Antigravity versions expecting nested "settings".
+			ctx2, cancel2 := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+			upBody2, status2, rpcErr2 := p.callUpstreamRPC(ctx2, "UpdatePermissionSettings", map[string]interface{}{
+				"settings": map[string]interface{}{
+					"permissionPreset":             upPreset,
+					"autoExecutionPolicy":          execPolicy,
+					"nonWorkspaceFileAccessPolicy": filePolicy,
+					"enableTerminalSandbox":        sandbox,
+				},
+			})
+			cancel2()
+			if rpcErr2 == nil && status2 == http.StatusOK {
+				upstreamOK = true
+			} else if rpcErr2 == nil && (status2 == http.StatusForbidden || status2 == http.StatusUnauthorized || status2 == http.StatusBadRequest) {
+				writeRPCError(w, status2, extractConnectErrorMessage(upBody2, "permission change rejected by upstream"))
+				return
+			}
+		}
+
+		state, err := writeLocalPermissionPreset(target)
+		if err != nil {
+			writeRPCError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		state.GlobalMode = state.Mode
+		state.GlobalLabel = state.Label
+		if upstreamOK {
+			state.Source = "upstream+local"
+		}
+		writeJSONStatus(w, http.StatusOK, state)
+		return
+	}
+
+	_ = label
+	_ = canonical
+	_ = unlocked
+	state, err := writeLocalPermissionPreset(target)
+	if err != nil {
+		writeRPCError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	state.GlobalMode = state.Mode
+	state.GlobalLabel = state.Label
+	writeJSONStatus(w, http.StatusOK, state)
+}
+
+// MemoryEntry represents a unified rule, GEMINI.md instruction, or cascade memory item.
+type MemoryEntry struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Scope    string `json:"scope"` // "global", "workspace", "memory"
+	Path     string `json:"path"`
+	Content  string `json:"content"`
+	Editable bool   `json:"editable"`
+}
+
+func allowedMemoryRoots(workspacePath string) []string {
+	home, _ := os.UserHomeDir()
+	roots := []string{
+		filepath.Join(home, ".gemini", "GEMINI.md"),
+		filepath.Join(home, ".gemini", "config", "GEMINI.md"),
+		filepath.Join(home, ".agents", "rules"),
+	}
+	for _, agDir := range antigravityHomeCandidatesForHome(home) {
+		roots = append(roots, filepath.Join(agDir, "memories"))
+	}
+	if workspacePath != "" {
+		roots = append(roots,
+			filepath.Join(workspacePath, "GEMINI.md"),
+			filepath.Join(workspacePath, ".agents", "rules"),
+		)
+	}
+	return roots
+}
+
+func isWithinMemoryRoots(target string, roots []string) bool {
+	if strings.TrimSpace(target) == "" || strings.ContainsRune(target, 0) {
+		return false
+	}
+	cleanLex, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	if fi, lerr := os.Lstat(cleanLex); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	cleanTarget := evalSymlinksExistingPrefix(cleanLex)
+	for _, root := range roots {
+		cleanRootLex, err := filepath.Abs(filepath.Clean(root))
+		if err != nil {
+			continue
+		}
+		cleanRoot := evalSymlinksExistingPrefix(cleanRootLex)
+		if cleanTarget == cleanRoot {
+			return true
+		}
+		if strings.HasSuffix(cleanRoot, ".md") {
+			continue
+		}
+		rel, err := filepath.Rel(cleanRoot, cleanTarget)
+		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			ext := strings.ToLower(filepath.Ext(cleanTarget))
+			if ext == ".md" || ext == ".txt" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HandleMemories manages Antigravity rules/instructions/memories via GetAllRules + sandboxed local files.
+func (p *Proxy) HandleMemories(w http.ResponseWriter, r *http.Request) {
+	home, _ := os.UserHomeDir()
+	workspacePath := ""
+	if ws := r.URL.Query().Get("workspacePath"); ws != "" {
+		workspacePath = ws
+	} else if wsURI := r.URL.Query().Get("workspaceUri"); wsURI != "" {
+		workspacePath = uriToFilePath(wsURI)
+	}
+	if workspacePath != "" {
+		validWS, wsErr := validateWorkspaceDir(workspacePath, false)
+		if wsErr != nil {
+			writeRPCError(w, http.StatusForbidden, wsErr.Error())
+			return
+		}
+		workspacePath = validWS
+	}
+
+	if r.Method == http.MethodGet {
+		memRoots := allowedMemoryRoots(workspacePath)
+		items := collectLocalMemories(home, workspacePath)
+		// Merge any upstream GetAllRules entries not yet in local list.
+		if port, _ := p.ActiveUpstream(); port > 0 {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			body, status, err := p.callUpstreamRPC(ctx, "GetAllRules", map[string]interface{}{})
+			cancel()
+			if err == nil && status == http.StatusOK {
+				var up struct {
+					Rules []struct {
+						Name        string `json:"name"`
+						Path        string `json:"path"`
+						Content     string `json:"content"`
+						Description string `json:"description"`
+					} `json:"rules"`
+				}
+				if json.Unmarshal(body, &up) == nil {
+					seen := make(map[string]bool)
+					for _, it := range items {
+						seen[it.Path] = true
+					}
+					for _, rl := range up.Rules {
+						if rl.Path != "" && seen[rl.Path] {
+							continue
+						}
+						editable := isWithinMemoryRoots(rl.Path, memRoots)
+						content := rl.Content
+						if content == "" && rl.Path != "" && editable {
+							if raw, err := readRegularFileLimitedNoFollow(rl.Path, 1<<20); err == nil {
+								content = string(raw)
+							}
+						}
+						items = append(items, MemoryEntry{
+							ID:       firstNonEmpty(rl.Path, rl.Name),
+							Title:    firstNonEmpty(rl.Name, filepath.Base(rl.Path), "Rule"),
+							Scope:    "global",
+							Path:     rl.Path,
+							Content:  content,
+							Editable: editable,
+						})
+					}
+				}
+			}
+		}
+		writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+			"ok":    true,
+			"items": items,
+		})
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Action        string `json:"action"` // "upsert" | "delete"
+		Scope         string `json:"scope"`  // "global" | "workspace" | "memory"
+		WorkspacePath string `json:"workspacePath"`
+		Path          string `json:"path"`
+		Title         string `json:"title"`
+		Content       string `json:"content"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024)).Decode(&req); err != nil {
+		writeRPCError(w, http.StatusBadRequest, "无效的请求体")
+		return
+	}
+	if req.WorkspacePath != "" {
+		validWS, wsErr := validateWorkspaceDir(req.WorkspacePath, false)
+		if wsErr != nil {
+			writeRPCError(w, http.StatusForbidden, wsErr.Error())
+			return
+		}
+		workspacePath = validWS
+	}
+	roots := allowedMemoryRoots(workspacePath)
+
+	targetPath := strings.TrimSpace(req.Path)
+	if targetPath == "" {
+		slug := sanitizeFileSlug(req.Title)
+		if slug == "" {
+			slug = "custom-memory"
+		}
+		switch req.Scope {
+		case "workspace":
+			if workspacePath == "" {
+				writeRPCError(w, http.StatusBadRequest, "未指定工作区路径")
+				return
+			}
+			targetPath = filepath.Join(workspacePath, ".agents", "rules", slug+".md")
+		case "memory":
+			targetPath = filepath.Join(resolveAntigravityHomeDirForHome(home), "memories", slug+".md")
+		default:
+			targetPath = filepath.Join(home, ".agents", "rules", slug+".md")
+		}
+	}
+
+	if !isWithinMemoryRoots(targetPath, roots) {
+		writeRPCError(w, http.StatusForbidden, "路径不在允许的记忆与规则目录内")
+		return
+	}
+	if err := ensureNotSymlinkTarget(targetPath); err != nil {
+		writeRPCError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	resolvedTarget := evalSymlinksExistingPrefix(targetPath)
+	if !isWithinMemoryRoots(resolvedTarget, roots) {
+		writeRPCError(w, http.StatusForbidden, "路径不在允许的记忆与规则目录内")
+		return
+	}
+
+	if strings.EqualFold(req.Action, "delete") {
+		if raw, readErr := readRegularFileLimitedNoFollow(resolvedTarget, 1<<20); readErr == nil && len(raw) > 0 && home != "" {
+			backupDir := filepath.Join(home, ".gemini", "backups", "deleted_memories")
+			if mkErr := os.MkdirAll(backupDir, 0o700); mkErr == nil {
+				stamp := time.Now().Format("20060102-150405.000")
+				backupPath := filepath.Join(backupDir, stamp+"_"+filepath.Base(resolvedTarget))
+				_ = os.WriteFile(backupPath, raw, 0o600)
+			}
+		}
+		if err := os.Remove(resolvedTarget); err != nil && !os.IsNotExist(err) {
+			writeRPCError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+			"ok":    true,
+			"items": collectLocalMemories(home, workspacePath),
+		})
+		return
+	}
+
+	if err := os.MkdirAll(filepath.Dir(resolvedTarget), 0o755); err != nil {
+		writeRPCError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Re-verify after MkdirAll so newly created parent chain contains no escaping symlinks.
+	if err := ensureNotSymlinkTarget(resolvedTarget); err != nil || !isWithinMemoryRoots(resolvedTarget, roots) {
+		writeRPCError(w, http.StatusForbidden, "拒绝写入非法或符号链接路径")
+		return
+	}
+	tmp := resolvedTarget + ".tmp"
+	if err := os.WriteFile(tmp, []byte(req.Content), 0o600); err != nil {
+		writeRPCError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := os.Rename(tmp, resolvedTarget); err != nil {
+		_ = os.Remove(tmp)
+		writeRPCError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+		"ok":    true,
+		"path":  resolvedTarget,
+		"items": collectLocalMemories(home, workspacePath),
+	})
+}
+
+func collectLocalMemories(home, workspacePath string) []MemoryEntry {
+	roots := allowedMemoryRoots(workspacePath)
+	var out []MemoryEntry
+	addFile := func(title, scope, path string) {
+		if !isWithinMemoryRoots(path, roots) {
+			return
+		}
+		raw, err := readRegularFileLimitedNoFollow(path, 1<<20)
+		if err != nil {
+			return
+		}
+		out = append(out, MemoryEntry{
+			ID:       path,
+			Title:    title,
+			Scope:    scope,
+			Path:     path,
+			Content:  string(raw),
+			Editable: true,
+		})
+	}
+
+	globalCandidates := []string{
+		filepath.Join(home, ".gemini", "GEMINI.md"),
+		filepath.Join(home, ".gemini", "config", "GEMINI.md"),
+	}
+	for _, p := range globalCandidates {
+		addFile("全局指令 ("+filepath.Base(filepath.Dir(p))+"/GEMINI.md)", "global", p)
+	}
+
+	scanRuleDir := func(dir, scope string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() || (!strings.HasSuffix(e.Name(), ".md") && !strings.HasSuffix(e.Name(), ".txt")) {
+				continue
+			}
+			addFile(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())), scope, filepath.Join(dir, e.Name()))
+		}
+	}
+
+	scanRuleDir(filepath.Join(home, ".agents", "rules"), "global")
+	for _, agDir := range antigravityHomeCandidatesForHome(home) {
+		scanRuleDir(filepath.Join(agDir, "memories"), "memory")
+	}
+	if workspacePath != "" {
+		addFile("项目指令 (GEMINI.md)", "workspace", filepath.Join(workspacePath, "GEMINI.md"))
+		scanRuleDir(filepath.Join(workspacePath, ".agents", "rules"), "workspace")
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Scope != out[j].Scope {
+			return out[i].Scope < out[j].Scope
+		}
+		return out[i].Title < out[j].Title
+	})
+	return out
+}
+
+func sanitizeFileSlug(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == '-' || r == '_' || r == ' ':
+			b.WriteByte('-')
+		case r > 127:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}

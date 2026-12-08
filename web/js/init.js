@@ -1,0 +1,3050 @@
+// --- Initialization ---
+
+function initApp() {
+  if (window.I18n) {
+    window.I18n.translateDOM(document);
+  }
+
+  // Initialize Image Viewer Modal
+  ImageViewerManager.init();
+
+  // === Security: Event delegation for dynamic UI actions (replaces inline onclick) ===
+  document.addEventListener("click", function(e) {
+    // 1. Click on thumbnail card anywhere opens the lightbox
+    const thumbCard = e.target.closest(".image-thumb-card");
+    if (thumbCard) {
+      const origUrl = thumbCard.dataset.originalUrl;
+      const thumbUrl = thumbCard.dataset.thumbUrl;
+      const fallbackUrl = thumbCard.dataset.fallbackUrl;
+      const title = thumbCard.dataset.title;
+      if (origUrl) {
+        ImageViewerManager.open(origUrl, title, thumbUrl, fallbackUrl);
+      }
+      return;
+    }
+
+    const btn = e.target.closest("[data-action]");
+    if (!btn) return;
+    const action = btn.dataset.action;
+    if (action === "open-image") {
+      const img = btn.tagName === "IMG" ? btn : btn.querySelector("img");
+      if (img && img.src) {
+        ImageViewerManager.open(img.src, "上传图片", img.src);
+      }
+    } else if (action === "open-lightbox") {
+      if (btn.tagName === "A") e.preventDefault();
+      const origUrl = btn.dataset.originalUrl;
+      const thumbUrl = btn.dataset.thumbUrl;
+      const fallbackUrl = btn.dataset.fallbackUrl;
+      const title = btn.dataset.title;
+      if (origUrl) {
+        ImageViewerManager.open(origUrl, title, thumbUrl, fallbackUrl);
+      }
+    } else if (action === "open-attachment-file") {
+      const uri = btn.dataset.uri;
+      const name = btn.dataset.name || "";
+      if (uri) {
+        if (typeof isWeChatChatArchiveName === "function" && isWeChatChatArchiveName(name) && typeof WeChatArchiveModal !== "undefined") {
+          WeChatArchiveModal.open(uri, name);
+        } else if (typeof resolveMediaRawUrl === "function") {
+          window.open(resolveMediaRawUrl(uri), "_blank", "noopener");
+        }
+      }
+    } else if (action === "stop-task") {
+      e.stopPropagation();
+      RunningTasksManager.stopTask(Number(btn.dataset.step) || 0, btn.dataset.id);
+    } else if (action === "install-plugin") {
+      const pluginId = btn.dataset.pluginId || btn.closest(".plugin-card-view")?.dataset.pluginId;
+      if (pluginId && typeof window.installPluginFromCard === "function") {
+        window.installPluginFromCard(pluginId);
+      }
+    } else if (action === "remove-pending-image") {
+      if (btn.dataset.id && typeof removePendingImage === "function") {
+        removePendingImage(btn.dataset.id);
+      }
+    } else if (action === "remove-pending-attachment") {
+      if (btn.dataset.id && typeof removePendingAttachment === "function") {
+        removePendingAttachment(btn.dataset.id);
+      }
+    } else if (action === "queue-send") {
+      LocalQueueManager.sendNow(btn.dataset.id);
+    } else if (action === "queue-edit") {
+      LocalQueueManager.edit(btn.dataset.id);
+    } else if (action === "queue-remove") {
+      LocalQueueManager.remove(btn.dataset.id);
+    }
+  });
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").then((reg) => {
+      reg.update().catch(() => {});
+    }).catch(() => {});
+  }
+
+  window.addEventListener("hashchange", renderRoute);
+
+  // The status pill / upstream port live in the settings sheet, so only poll while it is open
+  // (openSettingsSheet refreshes it immediately).
+  const isSettingsOpen = () => {
+    const sheet = document.getElementById("sheet-settings");
+    return !!sheet && !sheet.classList.contains("hidden");
+  };
+  setInterval(() => {
+    if (document.visibilityState === "visible" && isSettingsOpen()) {
+      checkGatewayStatus();
+    }
+  }, 6000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (isSettingsOpen()) checkGatewayStatus();
+      if (activeCascadeId) {
+        if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
+          connectStreamWs(activeCascadeId);
+        }
+      }
+    }
+  });
+
+  // Navigation & Sheets
+  document.getElementById("btn-back")?.addEventListener("click", () => {
+    triggerHaptic("selection");
+    navigateTo(SubagentManager.backHash());
+  });
+  const btnNewEl = document.getElementById("btn-new");
+  if (btnNewEl) {
+    let newBtnLpTimer = null;
+    let newBtnLpFired = false;
+    let newBtnStartX = 0;
+    let newBtnStartY = 0;
+
+    const triggerDirectPureChat = () => {
+      if (typeof triggerHaptic === "function") triggerHaptic("medium");
+      if (typeof startDraftSession === "function") {
+        startDraftSession({ isPure: true, name: "新对话", path: "", uri: "", rawId: "outside-of-project" });
+      }
+    };
+
+    btnNewEl.title = typeof t === "function" ? t("轻点新建会话，长按或右键直达纯对话") : "轻点新建会话，长按或右键直达纯对话";
+    btnNewEl.addEventListener("pointerdown", (e) => {
+      if (e.button && e.button !== 0) return;
+      newBtnLpFired = false;
+      newBtnStartX = e.clientX;
+      newBtnStartY = e.clientY;
+      clearTimeout(newBtnLpTimer);
+      newBtnLpTimer = setTimeout(() => {
+        newBtnLpFired = true;
+        triggerDirectPureChat();
+      }, 380);
+    });
+    btnNewEl.addEventListener("pointermove", (e) => {
+      if (!newBtnLpTimer) return;
+      if (Math.hypot(e.clientX - newBtnStartX, e.clientY - newBtnStartY) > 10) {
+        clearTimeout(newBtnLpTimer);
+        newBtnLpTimer = null;
+      }
+    });
+    const clearNewBtnLp = () => {
+      if (newBtnLpTimer) {
+        clearTimeout(newBtnLpTimer);
+        newBtnLpTimer = null;
+      }
+    };
+    btnNewEl.addEventListener("pointerup", clearNewBtnLp);
+    btnNewEl.addEventListener("pointercancel", clearNewBtnLp);
+    btnNewEl.addEventListener("pointerleave", clearNewBtnLp);
+    btnNewEl.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      clearNewBtnLp();
+      triggerDirectPureChat();
+    });
+    btnNewEl.addEventListener("click", (e) => {
+      if (newBtnLpFired) {
+        newBtnLpFired = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      openNewSheet();
+    });
+  }
+  // Lightweight in-memory Web diagnostic ring buffer + one-tap field log export (Settings button & long-press)
+  if (!window.MgyDiagLogs) {
+    const MAX_WEB_DIAG_LOGS = 150;
+    const webLogRing = [];
+    const sanitizeDiag = (raw) => String(raw || "")
+      .replace(/\b(?:agy|multigravity):\/\/pair\?[^\s"']+/gi, "<redacted-pair-uri>")
+      .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@:]+:[^/\s@]+@)/g, "$1<redacted>@")
+      .replace(/(authorization\s*[:=]\s*(?:bearer|basic)\s+|(?:bearer|basic)\s+)([A-Za-z0-9._\-+/=]{6,})/gi, "$1<redacted>")
+      .replace(/(\b(?:set-cookie|cookie)\s*[:=]\s*["']?)([^\r\n;"]+)/gi, "$1<redacted>")
+      .replace(/([?&](?:token|auth_token|access_token|refresh_token|device_token|relay_token|session_token|id_token|code|pair_code|invite_code|pk|secret|client_secret|hub_secret|key|api_key|apikey|auth|csrf|csrf_token|ticket|ws_ticket|jwt|sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&\s"']+)/gi, "$1<redacted>")
+      .replace(/(\b(?:[a-z0-9_-]*_token|token|csrf|pair_code|pairing_code|invite_code|secret|hub_secret|client_secret|password|passwd|api_key|apikey|device_key|private_key|x-auth-token|x-admin-token|x-mgy-hub-token|x-codeium-csrf-token|x-amz-signature|x-amz-security-token|jwt|sig|signature|agy_dt|pk)["']?\s*[:=]\s*["']?)([^\s"&,;'\}\]]+)/gi, "$1<redacted>");
+    const pushWebLog = (level, tag, msg) => {
+      const d = new Date();
+      const ts = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+      const line = `${ts} [${level}][${tag}] ${sanitizeDiag(msg).replace(/\s+/g, " ").slice(0, 400)}`;
+      if (webLogRing.length >= MAX_WEB_DIAG_LOGS) webLogRing.shift();
+      webLogRing.push(line);
+    };
+    window.addEventListener("error", (ev) => {
+      pushWebLog("ERROR", "WindowError", `${ev.message || "error"} @ ${ev.filename || ""}:${ev.lineno || 0}`);
+    });
+    window.addEventListener("unhandledrejection", (ev) => {
+      const reason = ev.reason?.stack || ev.reason?.message || String(ev.reason || "rejection");
+      pushWebLog("ERROR", "UnhandledRejection", reason);
+    });
+    const origConsoleError = console.error;
+    console.error = function (...args) {
+      try {
+        pushWebLog("ERROR", "Console", args.map((a) => (a instanceof Error ? (a.stack || a.message) : (typeof a === "object" ? JSON.stringify(a) : String(a)))).join(" "));
+      } catch (_) {}
+      return origConsoleError.apply(this, args);
+    };
+    pushWebLog("INFO", "Lifecycle", `web init ua=${navigator.userAgent}`);
+
+    const buildFieldLogsBundle = async () => {
+      let gwData = null;
+      let gwErr = "";
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3000);
+      try {
+        const resp = await fetch("/gateway/diagnostics/logs?lines=120", {
+          cache: "no-store",
+          signal: ctrl.signal,
+          _mgySkipGlobal401: true
+        });
+        if (resp.ok) {
+          gwData = await resp.json();
+        } else {
+          gwErr = resp.status === 404 ? "HTTP 404 (upgrade mgy gateway)" : `HTTP ${resp.status}`;
+        }
+      } catch (err) {
+        gwErr = sanitizeDiag(err?.message || String(err || "unreachable"));
+      } finally {
+        clearTimeout(timer);
+      }
+      const clientLines = webLogRing.slice(-100);
+      const safeGwLines = Array.isArray(gwData?.lines) ? gwData.lines.map((l) => sanitizeDiag(l)) : [];
+      const safeGwReason = gwData?.upstream_reason ? sanitizeDiag(gwData.upstream_reason) : "";
+      const safeGwErr = sanitizeDiag(gwErr || "unreachable");
+      const text = [
+        "=== Multigravity Field Diagnostic Logs ===",
+        `Time: ${new Date().toISOString()}`,
+        `Platform: Web (${navigator.platform || "unknown"})`,
+        `UserAgent: ${navigator.userAgent}`,
+        `URL: ${location.origin}${location.pathname}`,
+        gwData
+          ? `Gateway: v${gwData.gateway_version || "?"} (${gwData.os || "?"}/${gwData.arch || "?"}) | uptime=${gwData.uptime_sec || 0}s | upstream=${gwData.upstream_connected ? "connected" : "disconnected"}${safeGwReason ? ` (${safeGwReason})` : ""}`
+          : `Gateway: unavailable (${safeGwErr})`,
+        "",
+        `[Client Recent Logs (${clientLines.length})]`,
+        ...(clientLines.length ? clientLines : ["(empty)"]),
+        "",
+        `[Gateway Recent Logs (${safeGwLines.length}/${gwData?.total_buffered || 0})]`,
+        ...(gwData ? (safeGwLines.length ? safeGwLines : ["(empty)"]) : [`(unavailable: ${safeGwErr})`])
+      ].join("\n");
+      return { text, hasGatewayLogs: safeGwLines.length > 0 };
+    };
+
+    const execCopyFallback = (text) => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch (_) {
+        return false;
+      }
+    };
+
+    const downloadLogsTxt = (text) => {
+      try {
+        const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `multigravity-diagnostics-${ts}.txt`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    const openFieldLogsDialog = (text, hasGatewayLogs) => {
+      const tr = (s) => (typeof t === "function" ? t(s) : s);
+      const dlg = document.getElementById("dialog-field-logs");
+      const ta = document.getElementById("field-logs-textarea");
+      const closeBtn = document.getElementById("btn-field-logs-close");
+      const copyBtn = document.getElementById("btn-field-logs-copy");
+      const dlBtn = document.getElementById("btn-field-logs-download");
+      if (!dlg || !ta) return false;
+      ta.value = text;
+      if (closeBtn) closeBtn.onclick = () => dlg.close();
+      if (dlBtn) {
+        dlBtn.onclick = () => {
+          if (downloadLogsTxt(text) && typeof showToast === "function") {
+            showToast(tr("已下载诊断日志"), 2200);
+          }
+        };
+      }
+      if (copyBtn) {
+        copyBtn.onclick = async () => {
+          let ok = false;
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+              await navigator.clipboard.writeText(text);
+              ok = true;
+            }
+          } catch (_) {}
+          if (!ok) {
+            ta.focus();
+            ta.select();
+            try { ok = Boolean(document.execCommand("copy")); } catch (_) {}
+          }
+          if (ok) {
+            const msg = hasGatewayLogs ? tr("已复制现场日志（含网关日志）") : tr("已复制现场日志");
+            if (typeof showToast === "function") showToast(msg, 2200);
+            dlg.close();
+          } else if (typeof showToast === "function") {
+            showToast(tr("复制现场日志失败"), 2200);
+          }
+        };
+      }
+      if (!dlg.open) {
+        try { dlg.showModal(); } catch (_) { dlg.setAttribute("open", ""); }
+      }
+      setTimeout(() => { try { ta.focus(); ta.select(); } catch (_) {} }, 40);
+      return true;
+    };
+
+    let copyingFieldLogs = false;
+    window.MgyDiagLogs = {
+      record: pushWebLog,
+      sanitize: sanitizeDiag,
+      recent: (n = 100) => webLogRing.slice(-n),
+      async copyFieldLogs() {
+        if (copyingFieldLogs) return;
+        copyingFieldLogs = true;
+        const tr = (s) => (typeof t === "function" ? t(s) : s);
+        try {
+          // Kick off bundle fetch immediately; on Safari/WebKit, register ClipboardItem Promise
+          // synchronously before awaiting network I/O so transient user activation does not expire.
+          const bundlePromise = buildFieldLogsBundle();
+          let copied = false;
+          if (
+            typeof ClipboardItem === "function" &&
+            navigator.clipboard &&
+            typeof navigator.clipboard.write === "function" &&
+            window.isSecureContext
+          ) {
+            try {
+              const item = new ClipboardItem({
+                "text/plain": bundlePromise.then((b) => new Blob([b.text], { type: "text/plain" }))
+              });
+              await navigator.clipboard.write([item]);
+              copied = true;
+            } catch (_) {}
+          }
+          const bundle = await bundlePromise;
+          if (!copied && navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
+            try {
+              await navigator.clipboard.writeText(bundle.text);
+              copied = true;
+            } catch (_) {}
+          }
+          if (!copied) {
+            copied = execCopyFallback(bundle.text);
+          }
+          if (copied) {
+            const msg = bundle.hasGatewayLogs ? tr("已复制现场日志（含网关日志）") : tr("已复制现场日志");
+            if (typeof showToast === "function") showToast(msg, 2200);
+          } else if (!openFieldLogsDialog(bundle.text, bundle.hasGatewayLogs)) {
+            if (downloadLogsTxt(bundle.text)) {
+              if (typeof showToast === "function") showToast(tr("已下载诊断日志"), 2200);
+            } else if (typeof showToast === "function") {
+              showToast(tr("复制现场日志失败"), 2200);
+            }
+          }
+        } finally {
+          copyingFieldLogs = false;
+        }
+      }
+    };
+  }
+
+  const settingsBtnEl = document.getElementById("btn-settings");
+  if (settingsBtnEl) {
+    let settingsLpTimer = null;
+    let settingsLpFired = false;
+    let settingsStartX = 0;
+    let settingsStartY = 0;
+    const clearSettingsLp = () => {
+      if (settingsLpTimer) {
+        clearTimeout(settingsLpTimer);
+        settingsLpTimer = null;
+      }
+    };
+    const triggerCopyLogs = () => {
+      window.MgyDiscoveryTips?.dismiss?.();
+      triggerHaptic("medium");
+      window.MgyDiagLogs?.copyFieldLogs?.();
+    };
+    settingsBtnEl.addEventListener("pointerdown", (e) => {
+      if (e.button === 2) return;
+      settingsLpFired = false;
+      settingsStartX = e.clientX;
+      settingsStartY = e.clientY;
+      clearSettingsLp();
+      settingsLpTimer = setTimeout(() => {
+        settingsLpFired = true;
+        triggerCopyLogs();
+      }, 350);
+    });
+    settingsBtnEl.addEventListener("pointermove", (e) => {
+      if (!settingsLpTimer) return;
+      if (Math.hypot(e.clientX - settingsStartX, e.clientY - settingsStartY) > 10) {
+        clearSettingsLp();
+      }
+    });
+    settingsBtnEl.addEventListener("pointerup", clearSettingsLp);
+    settingsBtnEl.addEventListener("pointercancel", clearSettingsLp);
+    settingsBtnEl.addEventListener("pointerleave", clearSettingsLp);
+    settingsBtnEl.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      clearSettingsLp();
+      triggerCopyLogs();
+    });
+    settingsBtnEl.addEventListener("click", (e) => {
+      if (settingsLpFired) {
+        settingsLpFired = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      window.MgyDiscoveryTips?.dismiss?.();
+      openSettingsSheet();
+    });
+  }
+
+  // New Conversation Sheet
+  document.getElementById("btn-sheet-new-close")?.addEventListener("click", () => {
+    triggerHaptic("light");
+    closeNewSheet();
+  });
+  const sheetNew = document.getElementById("sheet-new");
+  sheetNew?.addEventListener("click", (e) => {
+    if (e.target === sheetNew) closeNewSheet();
+  });
+  enableSheetPullToDismiss(sheetNew, closeNewSheet);
+
+  // Settings Sheet
+  document.getElementById("btn-sheet-settings-close")?.addEventListener("click", () => {
+    triggerHaptic("light");
+    closeSettingsSheet();
+  });
+  document.getElementById("btn-rescan-gateway")?.addEventListener("click", rescanGateway);
+  document.getElementById("btn-export-diag-logs")?.addEventListener("click", () => {
+    triggerHaptic("light");
+    window.MgyDiagLogs?.copyFieldLogs?.();
+  });
+  document.getElementById("btn-open-pairing")?.addEventListener("click", () => {
+    closeSettingsSheet();
+    openPairingSheet();
+  });
+  document.getElementById("btn-unpair-device")?.addEventListener("click", unpairDevice);
+  document.getElementById("btn-clear-web-cache")?.addEventListener("click", clearWebCache);
+  const sheetSettings = document.getElementById("sheet-settings");
+  sheetSettings?.addEventListener("click", (e) => {
+    if (e.target === sheetSettings) closeSettingsSheet();
+  });
+  enableSheetPullToDismiss(sheetSettings, closeSettingsSheet);
+
+  // Pairing Sheet
+  document.getElementById("btn-sheet-pairing-cancel")?.addEventListener("click", closePairingSheet);
+  document.getElementById("btn-sheet-pairing-submit")?.addEventListener("click", submitPairing);
+  const sheetPairing = document.getElementById("sheet-pairing");
+  sheetPairing?.addEventListener("click", (e) => {
+    if (e.target === sheetPairing) closePairingSheet();
+  });
+
+  if (typeof initPairingScan === "function") initPairingScan();
+  initContentSearch();
+  initMessageActions();
+  initSlashCommands();
+  if (typeof initWorkflowTemplates === "function") initWorkflowTemplates();
+  initChangesSheet();
+  initGitSheet();
+  initModelSettings();
+  initSubagents();
+  initBottomStackObserver();
+
+  // iOS Alert Dialog: Rename Conversation
+  document.getElementById("btn-alert-rename-cancel")?.addEventListener("click", closeRenameAlert);
+  document.getElementById("btn-alert-rename-save")?.addEventListener("click", submitRenameConversation);
+  document.getElementById("input-rename-title")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitRenameConversation();
+    }
+  });
+  const alertRename = document.getElementById("alert-rename");
+  alertRename?.addEventListener("click", (e) => {
+    if (e.target === alertRename) closeRenameAlert();
+  });
+
+  // iOS ActionSheet: Delete Conversation Confirmation
+  document.getElementById("btn-actionsheet-delete-cancel")?.addEventListener("click", closeDeleteActionSheet);
+  document.getElementById("actionsheet-delete-backdrop")?.addEventListener("click", closeDeleteActionSheet);
+  document.getElementById("btn-actionsheet-delete-confirm")?.addEventListener("click", confirmDeleteConversation);
+
+  // iOS ActionSheet: Archive / Unarchive Conversation Confirmation
+  document.getElementById("btn-actionsheet-archive-cancel")?.addEventListener("click", closeArchiveActionSheet);
+  document.getElementById("actionsheet-archive-backdrop")?.addEventListener("click", closeArchiveActionSheet);
+  document.getElementById("btn-actionsheet-archive-confirm")?.addEventListener("click", confirmArchiveConversation);
+
+  // Initialize iOS Gestures & Viewport Handling
+  initPullToRefresh();
+  initEdgeSwipeBack();
+  initVisualViewportHandling();
+
+  // Pairing codes in the URL must never silently replace an existing device token.
+  const urlParams = new URLSearchParams(window.location.search);
+  const autoPairCode = urlParams.get("pair_code") || urlParams.get("code");
+  if (autoPairCode) {
+    window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
+    const alreadyPaired = isDevicePaired();
+    const hint = alreadyPaired
+      ? "链接包含配对码。当前设备已配对，确认后才会替换现有凭据。"
+      : "链接包含配对码，请确认后再配对。";
+    openPairingSheet(hint);
+    const inputEl = document.getElementById("input-pairing-code");
+    if (inputEl) inputEl.value = autoPairCode;
+  }
+
+  updateAuthUI();
+
+  // Action Button (Send / Stop / Voice Mode / Hangup)
+  const sendBtn = document.getElementById("btn-send");
+  sendBtn?.addEventListener("click", () => {
+    const isRunning = isCascadeRunning(activeCascadeId);
+    const hasContextItems = !!(window.Phase3?.contextItems?.length);
+    const hasContent = (document.getElementById("chat-input")?.value.trim().length > 0) || (pendingImages && pendingImages.length > 0) || (typeof pendingAttachments !== "undefined" && pendingAttachments.length > 0) || !!getSelectedSlashCommand() || hasContextItems;
+    const inVoiceCall = typeof WebVoiceCallManager !== "undefined" && WebVoiceCallManager.isInCall;
+    const voiceEnabled = typeof WebVoiceCallManager !== "undefined" && WebVoiceCallManager.isVoiceModeEnabled();
+
+    if (inVoiceCall && !hasContent) {
+      WebVoiceCallManager.endCall();
+    } else if (hasContent) {
+      sendMessage();
+    } else if (isRunning) {
+      if (typeof isPostSendStopGuarded === "function" && isPostSendStopGuarded()) return;
+      cancelCurrentTask();
+    } else if (voiceEnabled) {
+      WebVoiceCallManager.startCall();
+    }
+  });
+
+  // Voice Mode Toggle in Settings
+  const voiceModeCheckbox = document.getElementById("settings-enable-voice-mode");
+  if (voiceModeCheckbox && typeof WebVoiceCallManager !== "undefined") {
+    voiceModeCheckbox.checked = WebVoiceCallManager.isVoiceModeEnabled();
+    voiceModeCheckbox.addEventListener("change", (e) => {
+      WebVoiceCallManager.setVoiceModeEnabled(!!e.target.checked);
+    });
+  }
+
+  // Language Selector in Settings (supports system / zh-CN / zh-Hant / en / ja / tr)
+  const langSelect = document.getElementById("settings-language-select");
+  if (langSelect && window.I18n) {
+    langSelect.value = window.I18n.getPreference ? window.I18n.getPreference() : "system";
+    langSelect.addEventListener("change", (e) => {
+      window.I18n.setLanguage(e.target.value);
+      window.MgyUIPrefsSync?.patch?.({ appLanguage: e.target.value });
+    });
+  }
+
+  // Font Size Scale in Settings (Antigravity 2.31+)
+  const fontSelect = document.getElementById("settings-font-size-scale");
+  const savedFontScale = localStorage.getItem("antigravity_font_scale") || "default";
+  if (savedFontScale === "compact") {
+    document.body.classList.add("font-compact");
+  } else if (savedFontScale === "comfortable") {
+    document.body.classList.add("font-comfortable");
+  }
+  if (fontSelect) {
+    fontSelect.value = savedFontScale;
+    fontSelect.addEventListener("change", (e) => {
+      const val = e.target.value;
+      localStorage.setItem("antigravity_font_scale", val);
+      document.body.classList.remove("font-compact", "font-comfortable");
+      if (val === "compact") document.body.classList.add("font-compact");
+      if (val === "comfortable") document.body.classList.add("font-comfortable");
+    });
+  }
+
+  // File Preview & Streaming Download Size Limits (read-only silent sync from Desktop/gateway /gateway/file-limits)
+  fetch("/gateway/file-limits", { credentials: "same-origin" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (!d || typeof d !== "object") return;
+      if (typeof d.maxPreviewMB === "number" && d.maxPreviewMB >= 5) {
+        try { localStorage.setItem("mgy_max_preview_mb", String(d.maxPreviewMB)); } catch (_) {}
+      }
+      if (typeof d.maxDownloadMB === "number" && d.maxDownloadMB >= 0) {
+        try { localStorage.setItem("mgy_max_download_mb", String(d.maxDownloadMB)); } catch (_) {}
+      }
+    })
+    .catch(() => {});
+  // Interface Display Preferences (independent positive toggles + one-time migration from legacy compact mode)
+  try {
+    if (localStorage.getItem("mgy_display_options_migrated_v1") !== "1") {
+      const legacyCompact = localStorage.getItem("agy_knowledge_mode") === "true";
+      const legacyToolsRaw = localStorage.getItem("agy_compact_collapse_tools");
+      const legacyCollapseTools = legacyToolsRaw === null ? true : legacyToolsRaw === "true";
+      const legacyTasksRaw = localStorage.getItem("agy_compact_collapse_tasks");
+      const legacyCollapseTasks = legacyTasksRaw === null ? true : legacyTasksRaw === "true";
+      const legacyHideHealthyCtx = localStorage.getItem("agy_compact_hide_healthy_ctx") === "true";
+      localStorage.setItem("mgy_show_tool_details", (legacyCompact && legacyCollapseTools) ? "0" : "1");
+      localStorage.setItem("mgy_show_running_tasks_expanded", (legacyCompact && legacyCollapseTasks) ? "0" : "1");
+      localStorage.setItem("mgy_show_always_context_meter", (legacyCompact && legacyHideHealthyCtx) ? "0" : "1");
+      localStorage.setItem("mgy_display_options_migrated_v1", "1");
+    }
+  } catch (_) {}
+
+  window.CompactModePrefs = {
+    showToolDetails() {
+      try { return localStorage.getItem("mgy_show_tool_details") !== "0"; } catch (_) { return true; }
+    },
+    showRunningTasksExpanded() {
+      try { return localStorage.getItem("mgy_show_running_tasks_expanded") !== "0"; } catch (_) { return true; }
+    },
+    showAlwaysContextMeter() {
+      try { return localStorage.getItem("mgy_show_always_context_meter") !== "0"; } catch (_) { return true; }
+    },
+    shouldShowNewChatLaunchpad() {
+      try { return localStorage.getItem("agy_new_chat_launchpad") !== "false"; } catch (_) { return true; }
+    },
+    shouldShowWeeklyPaceCursor() {
+      try { return localStorage.getItem("mgy.weeklyPaceCursorEnabled") !== "0"; } catch (_) { return true; }
+    },
+    shouldShowModelPickerQuota() {
+      try { return localStorage.getItem("mgy.modelPickerQuotaEnabled") !== "0"; } catch (_) { return true; }
+    },
+    isModelPickerQuotaWeekly() {
+      try { return localStorage.getItem("mgy.modelPickerQuotaWeekly") === "1"; } catch (_) { return false; }
+    },
+    shouldCollapseTools() {
+      return !this.showToolDetails();
+    },
+    shouldCollapseTasks() {
+      return !this.showRunningTasksExpanded();
+    },
+    shouldShowContextMeter(meter, isRunning = false, hasPendingInteraction = false) {
+      if (!meter) return false;
+      if (this.showAlwaysContextMeter()) return true;
+      if (Boolean(meter.isOverflow) || (Number(meter.percentage) || 0) >= 70) return true;
+      if (meter.cacheStatus === "miss_streak" || (Number(meter.cacheMissStreak) || 0) >= 2) return true;
+      if (!isRunning && !hasPendingInteraction && (Number(meter.usedTokens) || 0) >= 40000 && meter.lastActivityAt) {
+        const ts = Date.parse(meter.lastActivityAt);
+        if (!Number.isNaN(ts) && (Date.now() - ts) / 60000 >= 15) return true;
+      }
+      return false;
+    }
+  };
+
+  const toolDetailsCheckbox = document.getElementById("settings-display-tool-details");
+  const runningTasksCheckbox = document.getElementById("settings-display-running-tasks");
+  const alwaysCtxCheckbox = document.getElementById("settings-display-always-ctx");
+  const launchpadCheckbox = document.getElementById("settings-display-launchpad");
+  const paceCursorCheckbox = document.getElementById("settings-display-pace-cursor");
+  const pickerQuotaCheckbox = document.getElementById("settings-display-picker-quota");
+  const pickerQuotaWindowRow = document.getElementById("settings-picker-quota-window-row");
+  const pickerQuotaSeg = document.getElementById("settings-picker-quota-seg");
+
+  const kmSummary = document.getElementById("settings-compact-summary");
+
+  const syncCompactUI = () => {
+    const tr = (s) => (typeof t === "function" ? t(s) : s);
+    const pick4 = (zhHans, zhHant, en, ja, tr) => window.I18n?.pick
+      ? window.I18n.pick(zhHans, zhHant, en, ja, tr)
+      : (window.I18n?.isZhHant?.() ? zhHant : (window.I18n?.isZhHans?.() ? zhHans : (window.I18n?.isJa?.() ? ja : (window.I18n?.isTr?.() ? (tr || en) : en))));
+    const showTools = window.CompactModePrefs.showToolDetails();
+    const showTasks = window.CompactModePrefs.showRunningTasksExpanded();
+    const showAlwaysCtx = window.CompactModePrefs.showAlwaysContextMeter();
+    const showLaunchpad = window.CompactModePrefs.shouldShowNewChatLaunchpad();
+    const showPace = window.CompactModePrefs.shouldShowWeeklyPaceCursor();
+    const showPickerQuota = window.CompactModePrefs.shouldShowModelPickerQuota();
+    const weekly = window.CompactModePrefs.isModelPickerQuotaWeekly();
+    if (toolDetailsCheckbox) toolDetailsCheckbox.checked = showTools;
+    if (runningTasksCheckbox) runningTasksCheckbox.checked = showTasks;
+    if (alwaysCtxCheckbox) alwaysCtxCheckbox.checked = showAlwaysCtx;
+    if (launchpadCheckbox) launchpadCheckbox.checked = showLaunchpad;
+    if (paceCursorCheckbox) paceCursorCheckbox.checked = showPace;
+    if (pickerQuotaCheckbox) pickerQuotaCheckbox.checked = showPickerQuota;
+    if (pickerQuotaWindowRow) {
+      pickerQuotaWindowRow.classList.toggle("compact-subpanel-disabled", !showPickerQuota);
+    }
+    if (pickerQuotaSeg) {
+      pickerQuotaSeg.querySelectorAll(".settings-seg-btn").forEach((btn) => {
+        const active = (btn.getAttribute("data-quota-window") === "weekly") === weekly;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+        btn.disabled = !showPickerQuota;
+      });
+    }
+    if (kmSummary) {
+      const count = [showTools, showTasks, showAlwaysCtx, showLaunchpad, showPace, showPickerQuota].filter(Boolean).length;
+      if (count === 6) {
+        kmSummary.textContent = tr("全部开启");
+      } else if (count === 0) {
+        kmSummary.textContent = tr("全部关闭");
+      } else {
+        kmSummary.textContent = pick4(`已开 ${count}/6`, `已開 ${count}/6`, `${count}/6 On`, `${count}/6 オン`, `${count}/6 Açık`);
+      }
+    }
+  };
+
+  const syncCommunityFeedbackLink = () => {
+    const linkEl = document.getElementById("settings-community-link");
+    const labelEl = document.getElementById("settings-community-label");
+    const isZhHans = Boolean(window.I18n && typeof window.I18n.isZhHans === "function" && window.I18n.isZhHans());
+    if (linkEl) {
+      linkEl.setAttribute("href", isZhHans ? "https://multigravity.app/wechat" : "https://t.me/mgyapp");
+    }
+    if (labelEl) {
+      labelEl.textContent = isZhHans ? "微信群" : "Telegram";
+    }
+  };
+
+  window.addEventListener("mgy:languagechange", () => {
+    syncCompactUI();
+    syncCommunityFeedbackLink();
+    if (langSelect && window.I18n?.getPreference) {
+      langSelect.value = window.I18n.getPreference();
+    }
+    if (btnNewEl) {
+      btnNewEl.title = typeof t === "function" ? t("轻点新建会话，长按或右键直达纯对话") : "轻点新建会话，长按或右键直达纯对话";
+    }
+    if (typeof syncAlertPrefsUI === "function") {
+      syncAlertPrefsUI();
+    }
+    if (typeof updateModelSwitchUI === "function") {
+      updateModelSwitchUI();
+    }
+    if (typeof currentCockpitQuotas !== "undefined" && currentCockpitQuotas) {
+      if (typeof renderQuotaStatusBar === "function") {
+        renderQuotaStatusBar(currentCockpitQuotas);
+      }
+      if (typeof renderQuotaSheet === "function") {
+        renderQuotaSheet(currentCockpitQuotas);
+      }
+    }
+    if (typeof currentTokenHistory !== "undefined" && currentTokenHistory && typeof renderTokenHistory === "function") {
+      renderTokenHistory(currentTokenHistory);
+    }
+    if (typeof currentContextMeter !== "undefined" && currentContextMeter && typeof renderAuditSheetContent === "function") {
+      const auditSheet = document.getElementById("sheet-audit");
+      if (auditSheet && !auditSheet.classList.contains("hidden")) {
+        renderAuditSheetContent(currentContextMeter);
+      }
+    }
+    if (window.Phase3) {
+      window.Phase3.renderPermissionUI?.();
+    }
+    if (window.Phase4) {
+      window.Phase4.refreshSettingsDesktopUpdateRow?.();
+      window.Phase4.rerenderHostUpdatesSubpage?.();
+    }
+  });
+
+  const applyCompactLiveEffects = () => {
+    if (typeof currentContextMeter !== "undefined" && typeof updateContextMeterUI === "function") {
+      updateContextMeterUI(currentContextMeter);
+    }
+    if (typeof RunningTasksManager !== "undefined" && typeof RunningTasksManager.syncCompactDefault === "function") {
+      RunningTasksManager.syncCompactDefault();
+    }
+    if (typeof window.refreshNewChatLaunchpad === "function") {
+      window.refreshNewChatLaunchpad();
+    }
+    if (typeof currentCockpitQuotas !== "undefined" && currentCockpitQuotas) {
+      if (typeof renderQuotaStatusBar === "function") {
+        renderQuotaStatusBar(currentCockpitQuotas);
+      }
+      if (typeof renderQuotaSheet === "function") {
+        renderQuotaSheet(currentCockpitQuotas);
+      }
+    }
+    if (typeof activeCascadeId !== "undefined" && activeCascadeId && typeof getSessionStepsCache === "function" && typeof renderMessages === "function") {
+      const cached = getSessionStepsCache(activeCascadeId);
+      if (cached && Array.isArray(cached.steps)) {
+        renderMessages(cached.steps, !!cached.isRunning);
+      }
+    }
+  };
+
+  window.syncCompactDisplayUIFromStorage = () => {
+    syncCompactUI();
+    applyCompactLiveEffects();
+  };
+
+  syncCompactUI();
+  syncCommunityFeedbackLink();
+  toolDetailsCheckbox?.addEventListener("change", (e) => {
+    try { localStorage.setItem("mgy_show_tool_details", e.target.checked ? "1" : "0"); } catch (_) {}
+    syncCompactUI();
+    applyCompactLiveEffects();
+    window.MgyUIPrefsSync?.patch?.({ showToolDetails: !!e.target.checked });
+  });
+  runningTasksCheckbox?.addEventListener("change", (e) => {
+    try { localStorage.setItem("mgy_show_running_tasks_expanded", e.target.checked ? "1" : "0"); } catch (_) {}
+    syncCompactUI();
+    applyCompactLiveEffects();
+    window.MgyUIPrefsSync?.patch?.({ showRunningTasksExpanded: !!e.target.checked });
+  });
+  alwaysCtxCheckbox?.addEventListener("change", (e) => {
+    try { localStorage.setItem("mgy_show_always_context_meter", e.target.checked ? "1" : "0"); } catch (_) {}
+    syncCompactUI();
+    applyCompactLiveEffects();
+    window.MgyUIPrefsSync?.patch?.({ showAlwaysContextMeter: !!e.target.checked });
+  });
+  launchpadCheckbox?.addEventListener("change", (e) => {
+    try { localStorage.setItem("agy_new_chat_launchpad", e.target.checked ? "true" : "false"); } catch (_) {}
+    syncCompactUI();
+    applyCompactLiveEffects();
+    window.MgyUIPrefsSync?.patch?.({ newChatLaunchpadEnabled: !!e.target.checked });
+  });
+  paceCursorCheckbox?.addEventListener("change", (e) => {
+    try { localStorage.setItem("mgy.weeklyPaceCursorEnabled", e.target.checked ? "1" : "0"); } catch (_) {}
+    syncCompactUI();
+    applyCompactLiveEffects();
+    window.MgyUIPrefsSync?.patch?.({ weeklyPaceCursor: !!e.target.checked });
+  });
+  pickerQuotaCheckbox?.addEventListener("change", (e) => {
+    try { localStorage.setItem("mgy.modelPickerQuotaEnabled", e.target.checked ? "1" : "0"); } catch (_) {}
+    syncCompactUI();
+    window.MgyUIPrefsSync?.patch?.({ modelPickerQuotaEnabled: !!e.target.checked });
+  });
+  pickerQuotaSeg?.querySelectorAll(".settings-seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!window.CompactModePrefs.shouldShowModelPickerQuota()) return;
+      const win = btn.getAttribute("data-quota-window") === "weekly" ? "weekly" : "5h";
+      try { localStorage.setItem("mgy.modelPickerQuotaWeekly", win === "weekly" ? "1" : "0"); } catch (_) {}
+      syncCompactUI();
+      window.MgyUIPrefsSync?.patch?.({ modelPickerQuotaWindow: win });
+    });
+  });
+
+  // Gateway Smart Alert Preferences (二级页「提醒内容」实时同步)
+  const alertKeys = [
+    "task_completion",
+    "task_stall",
+    "cache_miss",
+    "quota_low",
+    "quota_bonus_reset",
+    "quota_anomaly",
+  ];
+  let currentAlertPrefs = {
+    task_completion: true,
+    task_stall: true,
+    cache_miss: true,
+    cache_miss_mode: "shadow",
+    quota_low: true,
+    quota_bonus_reset: true,
+    quota_anomaly: true,
+    stall_minutes: 8,
+  };
+
+  const syncAlertPrefsUI = (errorText = "") => {
+    const p4 = (zhHans, zhHant, en, ja, tr) => window.I18n?.pick
+      ? window.I18n.pick(zhHans, zhHant, en, ja, tr)
+      : (window.I18n?.isZhHant?.() ? zhHant : (window.I18n?.isZhHans?.() ? zhHans : (window.I18n?.isJa?.() ? ja : (window.I18n?.isTr?.() ? (tr || en) : en))));
+    const isCacheMissLive = String(currentAlertPrefs.cache_miss_mode || "shadow").toLowerCase() === "live";
+    const cacheMissRow = document.getElementById("settings-alert-cache-miss-row");
+    if (cacheMissRow) {
+      cacheMissRow.classList.toggle("hidden", !isCacheMissLive);
+    }
+    const visibleAlertKeys = isCacheMissLive
+      ? alertKeys
+      : alertKeys.filter((k) => k !== "cache_miss");
+    let enabled = 0;
+    for (const k of alertKeys) {
+      const el = document.querySelector(`#settings-sub-alerts input[data-alert-key="${k}"]`);
+      if (el) el.checked = currentAlertPrefs[k] !== false;
+    }
+    for (const k of visibleAlertKeys) {
+      if (currentAlertPrefs[k] !== false) enabled++;
+    }
+    const summaryEl = document.getElementById("settings-alerts-summary");
+    if (summaryEl) {
+      if (enabled === visibleAlertKeys.length) {
+        summaryEl.textContent = p4("全部开启", "全部開啟", "All On", "すべてオン", "Tümü Açık");
+      } else if (enabled === 0) {
+        summaryEl.textContent = p4("全部关闭", "全部關閉", "All Off", "すべてオフ", "Tümü Kapalı");
+      } else {
+        summaryEl.textContent = p4(`已开 ${enabled}/${visibleAlertKeys.length}`, `已開 ${enabled}/${visibleAlertKeys.length}`, `${enabled}/${visibleAlertKeys.length} On`, `${enabled}/${visibleAlertKeys.length} オン`, `${enabled}/${visibleAlertKeys.length} Açık`);
+      }
+    }
+    const stallDesc = document.getElementById("settings-alert-stall-desc");
+    if (stallDesc) {
+      const mins = Number(currentAlertPrefs.stall_minutes) > 0 ? Number(currentAlertPrefs.stall_minutes) : 8;
+      stallDesc.textContent = p4(
+        `连续 ${mins} 分钟无新输出或步骤推进时提醒`,
+        `連續 ${mins} 分鐘無新輸出或步驟推進時提醒`,
+        `Notify after ${mins} min with no new output or step progress`,
+        `${mins} 分間新しい出力や進行がない場合に通知`,
+        `${mins} dk boyunca yeni çıktı veya adım ilerlemesi olmazsa bildir`
+      );
+    }
+    const cacheMissDesc = document.getElementById("settings-alert-cache-miss-desc");
+    if (cacheMissDesc) {
+      cacheMissDesc.textContent = p4(
+        "长任务连续 3 步大上下文未命中缓存时提醒",
+        "長任務連續 3 步大上下文未命中快取時提醒",
+        "Notify after 3 consecutive large-context cache misses",
+        "大コンテキストで3ステップ連続キャッシュ未命中時に通知",
+        "Büyük bağlamda art arda 3 adımda cache isabetsizliği olursa bildir"
+      );
+    }
+    const footerEl = document.getElementById("settings-alerts-footer");
+    if (footerEl) {
+      footerEl.textContent =
+        errorText ||
+        p4(
+          "开关实时同步至本机网关并跨设备生效。",
+          "開關即時同步至本機閘道並跨裝置生效。",
+          "Toggles sync live to your local gateway across paired devices.",
+          "設定はローカルゲートウェイへ即時同期され、全端末に反映されます。",
+          "Ayarlar yerel ağ geçidine anında senkronize edilir ve tüm eşleştirilmiş cihazlarda geçerli olur."
+        );
+    }
+  };
+
+  window.PushAlertPrefs = {
+    async refresh() {
+      try {
+        const resp = await fetch("/api/v1/push/preferences");
+        if (resp && resp.ok) {
+          const data = await resp.json();
+          if (data && typeof data === "object") {
+            currentAlertPrefs = { ...currentAlertPrefs, ...data };
+          }
+        }
+      } catch (_) {}
+      syncAlertPrefsUI();
+    },
+    async update(key, value) {
+      const prev = { ...currentAlertPrefs };
+      currentAlertPrefs[key] = Boolean(value);
+      syncAlertPrefsUI();
+      try {
+        const resp = await fetch("/api/v1/push/preferences", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ [key]: Boolean(value) }),
+        });
+        if (!resp || !resp.ok) {
+          currentAlertPrefs = prev;
+          const errMsg = window.I18n?.pick
+            ? window.I18n.pick("同步失败，请检查网关连接", "同步失敗，請檢查閘道連線", "Sync failed. Check gateway connection.", "同期に失敗しました。接続を確認してください。", "Senkronizasyon başarısız. Ağ geçidi bağlantısını kontrol edin.")
+            : (typeof t === "function" ? t("同步失败，请检查网关连接") : "同步失败，请检查网关连接");
+          syncAlertPrefsUI(errMsg);
+          return;
+        }
+        const data = await resp.json();
+        if (data && typeof data === "object") {
+          currentAlertPrefs = { ...currentAlertPrefs, ...data };
+        }
+        syncAlertPrefsUI();
+      } catch (_) {
+        currentAlertPrefs = prev;
+        syncAlertPrefsUI(typeof t === "function" ? t("同步失败，请检查网关连接") : "同步失败，请检查网关连接");
+      }
+    },
+  };
+
+  document.querySelectorAll("#settings-sub-alerts input[data-alert-key]").forEach((input) => {
+    input.addEventListener("change", (e) => {
+      const key = e.target.getAttribute("data-alert-key");
+      if (key) window.PushAlertPrefs.update(key, e.target.checked);
+    });
+  });
+  syncAlertPrefsUI();
+  window.PushAlertPrefs.refresh();
+  window.MgyBrowserAlerts?.bindSettingsUI?.();
+
+  // --- AI Assist (Smart Translation, Next-Prompt Suggestions & Custom Inference Engine) ---
+  let aiAssistState = {
+    prefs: {
+      titleTranslateEnabled: false,
+      titleTranslateLang: "",
+      titleTranslateLangName: "",
+      chapterTitleTranslateEnabled: false,
+      stepPlanTranslateEnabled: false,
+      focusTranslateEnabled: false,
+      stepDetailTranslateEnabled: false,
+      swarmTranslateEnabled: false,
+      nextPromptEnabled: false,
+      postCompactRehydrateEnabled: false,
+      engineMode: "openai",
+      customBaseUrl: "",
+      customModel: "",
+    },
+    modelName: "",
+    resolvedLangName: "",
+    available: false,
+    rehydrateHookInstalled: false,
+    hasCustomApiKey: false,
+    maskedApiKey: "",
+    savedKeySlots: {},
+    providerProfiles: {},
+    nextPromptProviderProfiles: {},
+    slotProfiles: {},
+    usingCustomEngine: false,
+    providers: [],
+    remoteModels: [],
+    remoteModelsSlotKey: "",
+    remoteModelsError: "",
+    isFetchingModels: false,
+    fetchModelsController: null,
+    engineDraft: {
+      mode: "openai",
+      baseUrl: "",
+      model: "",
+      apiKey: "",
+      dirty: false,
+      showKey: false,
+      busy: false,
+      feedbackOk: null,
+      feedbackMsg: "",
+      feedbackLatencyMs: 0,
+    },
+  };
+
+  // --- On-demand Step & Thinking Translation (bounded LRU cache + split sealed/tail scheduler) ---
+  const STEP_DETAIL_CACHE_MAX = 400;
+  const STEP_DETAIL_CHUNK_MAX_ITEMS = 12;
+  const STEP_DETAIL_CHUNK_MAX_CHARS = 6500;
+  const stepDetailCache = new Map();
+  const stepDetailShowOriginal = new Map(); // blockKey -> bool
+  const stepDetailInFlightSealed = new Set(); // cacheKey
+  const stepDetailTailTimers = new Map(); // blockKey -> timerId
+  const stepDetailActiveOps = new Map(); // blockKey -> count
+  let stepDetailTitleDebounceTimer = 0;
+
+  function stepDetailHashKey(kind, lang, rawText) {
+    const s = String(rawText || "").trim();
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= (ch + (i & 255));
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    return `${kind}|${String(lang || "").toLowerCase()}|${s.length.toString(36)}|${h1.toString(16)}_${h2.toString(16)}`;
+  }
+
+  function stepDetailCacheGet(kind, lang, rawText) {
+    const key = stepDetailHashKey(kind, lang, rawText);
+    if (!stepDetailCache.has(key)) return null;
+    const val = stepDetailCache.get(key);
+    stepDetailCache.delete(key);
+    stepDetailCache.set(key, val);
+    return val;
+  }
+
+  function stepDetailCacheSet(key, val) {
+    if (stepDetailCache.has(key)) stepDetailCache.delete(key);
+    stepDetailCache.set(key, val);
+    if (stepDetailCache.size > STEP_DETAIL_CACHE_MAX) {
+      let drop = 80;
+      for (const k of stepDetailCache.keys()) {
+        stepDetailCache.delete(k);
+        if (--drop <= 0) break;
+      }
+    }
+  }
+
+  function looksLikeBareCodeTokenWeb(t) {
+    if (/\s/.test(t)) return false;
+    const lower = t.toLowerCase();
+    if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("file://")) return true;
+    if (t.startsWith("/") || t.includes("/Users/") || t.includes("/home/") || t.includes("C:\\")) return true;
+    if (/[_./\\:+\-=()[\]{}<>@#$%^&*~]/.test(t)) return true;
+    let hasLower = false;
+    let hasInternalUpper = false;
+    for (let i = 0; i < t.length; i++) {
+      const c = t.charCodeAt(i);
+      if (c >= 97 && c <= 122) hasLower = true;
+      else if (i > 0 && c >= 65 && c <= 90) hasInternalUpper = true;
+    }
+    return hasLower && hasInternalUpper;
+  }
+
+  function stripNonProseTokensWeb(raw) {
+    return String(raw || "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/`[^`]*`/g, " ")
+      .replace(/\]\((?:https?:|file:|\/)[^)\s]*\)/gi, "]")
+      .replace(/\b(?:https?|file):\/\/[^\s<>)"']+/gi, " ")
+      .replace(/(?:^|[\s(])(?:\/[\w.+\-]+){2,}/g, " ")
+      .replace(/\b[\w.+\-]+\.(?:tsx?|jsx?|go|swift|py|rs|md|json|ya?ml|css|scss|html|sh|sql|proto|pb|xcstrings|toml|lock|mjs|cjs|vue|svelte|kt|java|c|cpp|h|hpp)\b/gi, " ")
+      .replace(/(?:^|\s)@[a-zA-Z0-9_.-]+/g, " ")
+      .replace(/\b(?:[a-z]+[A-Z]\w*|\w+_\w+)\b/g, " ")
+      .trim();
+  }
+
+  function needsStepDetailTranslationWeb(raw) {
+    const dev = resolveWebTitleTargetLanguage();
+    if (dev.isEnglish) return false;
+    const t = String(raw || "").trim();
+    if (!t) return false;
+    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) return false;
+    if (looksLikeBareCodeTokenWeb(t)) return false;
+
+    const prose = stripNonProseTokensWeb(t);
+    if (!prose) return false;
+
+    let han = 0, kana = 0, hangul = 0, latin = 0, otherForeign = 0;
+    for (let i = 0; i < prose.length; i++) {
+      const v = prose.charCodeAt(i);
+      if ((v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3400 && v <= 0x4DBF)) han++;
+      else if ((v >= 0x3040 && v <= 0x30FF) || (v >= 0x31F0 && v <= 0x31FF)) kana++;
+      else if ((v >= 0xAC00 && v <= 0xD7AF) || (v >= 0x1100 && v <= 0x11FF)) hangul++;
+      else if ((v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)) latin++;
+      else if ((v >= 0x0400 && v <= 0x04FF) || (v >= 0x0600 && v <= 0x06FF) || (v >= 0x0E00 && v <= 0x0E7F) || (v >= 0x0590 && v <= 0x05FF)) otherForeign++;
+    }
+    if (dev.kind === "zh-Hans" || dev.kind === "zh-Hant") {
+      if (kana >= 2 || hangul >= 2 || otherForeign >= 3) return true;
+      if (han > 0 && han * 3 >= (han + latin)) return false;
+      return latin >= 4;
+    }
+    if (dev.kind === "ja") {
+      if (hangul >= 2 || otherForeign >= 3) return true;
+      if (kana >= 2 && (kana + han) * 3 >= (kana + han + latin)) return false;
+      return latin >= 4 || han >= 2;
+    }
+    return latin >= 4 || han >= 2 || kana >= 2 || hangul >= 2 || otherForeign >= 3;
+  }
+
+  function isStepDetailTranslateActiveWeb() {
+    const dev = resolveWebTitleTargetLanguage();
+    return !dev.isEnglish && Boolean(aiAssistState.available) && Boolean(aiAssistState.prefs.stepDetailTranslateEnabled);
+  }
+
+  function isSwarmTranslateActiveWeb() {
+    const dev = resolveWebTitleTargetLanguage();
+    return !dev.isEnglish && Boolean(aiAssistState.available) && Boolean(aiAssistState.prefs.swarmTranslateEnabled);
+  }
+
+  function splitParagraphsWeb(raw) {
+    return String(raw || "").split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  function stepDetailP4(zhHans, zhHant, en, ja, tr) {
+    return window.I18n?.pick
+      ? window.I18n.pick(zhHans, zhHant, en, ja, tr)
+      : (window.I18n?.isZhHant?.() ? zhHant : (window.I18n?.isZhHans?.() ? zhHans : (window.I18n?.isJa?.() ? ja : (window.I18n?.isTr?.() ? (tr || en) : en))));
+  }
+
+  function buildStepTrPillInnerHtml(isLoading, hasTr, showOrig) {
+    if (isLoading) {
+      return `<span class="step-tr-spin" aria-hidden="true"></span><span>${stepDetailP4("翻译中", "翻譯中", "Translating", "翻訳中", "Çevriliyor")}</span>`;
+    }
+    const label = hasTr
+      ? (showOrig ? stepDetailP4("看译文", "看譯文", "Translated", "翻訳を見る", "Çeviri") : stepDetailP4("原文", "原文", "Original", "原文", "Orijinal"))
+      : stepDetailP4("翻译", "翻譯", "Translate", "翻訳", "Çevir");
+    return `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg><span>${label}</span>`;
+  }
+
+  function renderTranslatedParagraphsWeb(kind, rawText, blockKey) {
+    const raw = String(rawText || "");
+    if (!isStepDetailTranslateActiveWeb()) {
+      return { text: raw, hasTr: false, showingTr: false };
+    }
+    const lang = resolveWebTitleTargetLanguage().bcp47;
+    const parts = splitParagraphsWeb(raw);
+    if (parts.length === 0) return { text: raw, hasTr: false, showingTr: false };
+    const showOrig = Boolean(stepDetailShowOriginal.get(blockKey));
+    let anyTr = false;
+    const mapped = parts.map((p) => {
+      const tr = stepDetailCacheGet(kind, lang, p);
+      if (tr) {
+        anyTr = true;
+        return tr;
+      }
+      return p;
+    });
+    if (!anyTr) return { text: raw, hasTr: false, showingTr: false };
+    if (showOrig) return { text: raw, hasTr: true, showingTr: false };
+    return { text: mapped.join("\n\n"), hasTr: true, showingTr: true };
+  }
+
+  async function translateStepDetailsOnDemandWeb(items, force = false) {
+    if (!isStepDetailTranslateActiveWeb() || !Array.isArray(items) || items.length === 0) return {};
+    const lang = resolveWebTitleTargetLanguage().bcp47;
+    const resolved = {};
+    const uncached = [];
+    for (const entry of items) {
+      const clean = String(entry?.text || "").trim();
+      if (!needsStepDetailTranslationWeb(clean)) continue;
+      const cKey = stepDetailHashKey(entry.kind, lang, clean);
+      const hit = stepDetailCache.get(cKey);
+      if (hit) {
+        resolved[entry.id] = hit;
+      } else {
+        uncached.push({ id: entry.id, kind: entry.kind, text: clean, cacheKey: cKey });
+      }
+    }
+    if (uncached.length === 0) return resolved;
+
+    const chunks = [];
+    let cur = [];
+    let curChars = 0;
+    for (const u of uncached) {
+      if (cur.length > 0 && (cur.length >= STEP_DETAIL_CHUNK_MAX_ITEMS || curChars + u.text.length > STEP_DETAIL_CHUNK_MAX_CHARS)) {
+        chunks.push(cur);
+        cur = [];
+        curChars = 0;
+      }
+      cur.push(u);
+      curChars += u.text.length;
+    }
+    if (cur.length > 0) chunks.push(cur);
+
+    for (const chunk of chunks) {
+      if (!isStepDetailTranslateActiveWeb()) break;
+      const keyById = new Map();
+      const reqItems = chunk.map((u) => {
+        keyById.set(u.id, u.cacheKey);
+        return { id: u.id, kind: u.kind, text: u.text };
+      });
+      try {
+        const resp = await fetch("/gateway/ai-assist/translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: reqItems, targetLang: lang, force: Boolean(force) }),
+        });
+        if (!resp || !resp.ok) continue;
+        const data = await resp.json();
+        const map = data?.translations || {};
+        for (const [id, tr] of Object.entries(map)) {
+          const cleanTr = String(tr || "").trim();
+          if (!cleanTr) continue;
+          resolved[id] = cleanTr;
+          const cKey = keyById.get(id);
+          if (cKey) stepDetailCacheSet(cKey, cleanTr);
+        }
+      } catch (_) {}
+    }
+    return resolved;
+  }
+
+  function isDetailsVisiblyExpandedWeb(detailsEl) {
+    if (!detailsEl || !detailsEl.open) return false;
+    let parent = detailsEl.parentElement?.closest("details");
+    while (parent) {
+      if (!parent.open) return false;
+      parent = parent.parentElement?.closest("details");
+    }
+    return true;
+  }
+
+  function updateStepDetailBlockVisualWeb(detailsEl) {
+    if (!detailsEl) return;
+    const active = isStepDetailTranslateActiveWeb();
+    const isThink = detailsEl.classList.contains("desktop-thinking-row");
+    const kind = isThink ? "thought" : "tool_body";
+    const blockKey = detailsEl.getAttribute("data-tr-key") || detailsEl.getAttribute("data-step-key") || "";
+    const bodyEl = isThink
+      ? detailsEl.querySelector(":scope > .desktop-thinking-body")
+      : detailsEl.querySelector(":scope > .desktop-step-detail-body .desktop-step-markdown");
+    if (!bodyEl) return;
+    const raw = bodyEl.dataset.rawText ?? bodyEl.textContent ?? "";
+    if (bodyEl.dataset.rawText === undefined) bodyEl.dataset.rawText = raw;
+
+    const pillHost = isThink
+      ? detailsEl.querySelector(":scope > summary.desktop-step-summary")
+      : detailsEl.querySelector(":scope > .desktop-step-detail-body");
+    let pill = detailsEl.querySelector(isThink ? ":scope > summary .step-tr-pill" : ":scope > .desktop-step-detail-body > .step-tr-bar .step-tr-pill");
+
+    if (!active || !needsStepDetailTranslationWeb(raw)) {
+      if (bodyEl.textContent !== raw) bodyEl.textContent = raw;
+      bodyEl.classList.remove("is-translated");
+      if (isThink) {
+        pill?.remove();
+      } else {
+        detailsEl.querySelector(":scope > .desktop-step-detail-body > .step-tr-bar")?.remove();
+      }
+      return;
+    }
+
+    const { text: renderedText, hasTr, showingTr } = renderTranslatedParagraphsWeb(kind, raw, blockKey);
+    if (bodyEl.textContent !== renderedText) bodyEl.textContent = renderedText;
+    bodyEl.classList.toggle("is-translated", showingTr);
+
+    const isLoading = (stepDetailActiveOps.get(blockKey) || 0) > 0;
+    const showOrig = Boolean(stepDetailShowOriginal.get(blockKey));
+    if (!pill && pillHost) {
+      pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "step-tr-pill";
+      pill.setAttribute("data-action", "toggle-step-tr");
+      pill.setAttribute("data-tr-kind", kind);
+      pill.setAttribute("data-tr-key", blockKey);
+      if (isThink) {
+        pillHost.appendChild(pill);
+      } else {
+        const bar = document.createElement("div");
+        bar.className = "step-tr-bar";
+        bar.appendChild(pill);
+        bodyEl.parentElement?.insertBefore(bar, bodyEl);
+      }
+    }
+    if (pill) {
+      pill.classList.toggle("is-active", showingTr);
+      pill.innerHTML = buildStepTrPillInnerHtml(isLoading, hasTr, showOrig);
+    }
+  }
+
+  function scheduleThinkingRowTranslationWeb(detailsEl, forceManual = false) {
+    if (!detailsEl || !isStepDetailTranslateActiveWeb() || !isDetailsVisiblyExpandedWeb(detailsEl)) return;
+    const bodyEl = detailsEl.querySelector(":scope > .desktop-thinking-body");
+    if (!bodyEl) return;
+    const raw = bodyEl.dataset.rawText ?? bodyEl.textContent ?? "";
+    const parts = splitParagraphsWeb(raw);
+    if (parts.length === 0) return;
+
+    const lang = resolveWebTitleTargetLanguage().bcp47;
+    const blockKey = detailsEl.getAttribute("data-tr-key") || detailsEl.getAttribute("data-step-key") || "";
+    const isRunning = detailsEl.getAttribute("data-running") === "1";
+
+    const runBatch = async (paras, markSealed, force) => {
+      const toSend = [];
+      const sealedKeys = [];
+      paras.forEach((p, idx) => {
+        if (!needsStepDetailTranslationWeb(p)) return;
+        const cKey = stepDetailHashKey("thought", lang, p);
+        if (stepDetailCache.has(cKey)) return;
+        if (stepDetailInFlightSealed.has(cKey)) return;
+        if (markSealed) {
+          stepDetailInFlightSealed.add(cKey);
+          sealedKeys.push(cKey);
+        }
+        toSend.push({ id: `p_${idx}`, kind: "thought", text: p });
+      });
+      if (toSend.length === 0) return;
+      stepDetailActiveOps.set(blockKey, (stepDetailActiveOps.get(blockKey) || 0) + 1);
+      updateStepDetailBlockVisualWeb(detailsEl);
+      try {
+        const res = await translateStepDetailsOnDemandWeb(toSend, force);
+        if (force && Object.keys(res).length > 0) {
+          stepDetailShowOriginal.set(blockKey, false);
+        }
+      } finally {
+        sealedKeys.forEach((k) => stepDetailInFlightSealed.delete(k));
+        stepDetailActiveOps.set(blockKey, Math.max(0, (stepDetailActiveOps.get(blockKey) || 1) - 1));
+        const liveEl = document.querySelector(`.desktop-thinking-row[data-tr-key="${CSS.escape(blockKey)}"]`) || detailsEl;
+        updateStepDetailBlockVisualWeb(liveEl);
+      }
+    };
+
+    if (isRunning && !forceManual) {
+      // Sealed paragraphs run independently without ever being cancelled by tail deltas
+      if (parts.length > 1) {
+        runBatch(parts.slice(0, -1), true, false);
+      }
+      const prevTimer = stepDetailTailTimers.get(blockKey);
+      if (prevTimer) clearTimeout(prevTimer);
+      stepDetailTailTimers.set(blockKey, setTimeout(() => {
+        stepDetailTailTimers.delete(blockKey);
+        const liveEl = document.querySelector(`.desktop-thinking-row[data-tr-key="${CSS.escape(blockKey)}"]`);
+        if (!liveEl || !isDetailsVisiblyExpandedWeb(liveEl)) return;
+        const liveBody = liveEl.querySelector(":scope > .desktop-thinking-body");
+        const liveRaw = liveBody?.dataset.rawText ?? liveBody?.textContent ?? "";
+        runBatch(splitParagraphsWeb(liveRaw), false, false);
+      }, 1800));
+      return;
+    }
+
+    const prevTimer = stepDetailTailTimers.get(blockKey);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      stepDetailTailTimers.delete(blockKey);
+    }
+    runBatch(parts, false, forceManual);
+  }
+
+  function scheduleToolMarkdownTranslationWeb(detailsEl, forceManual = false) {
+    if (!detailsEl || !isStepDetailTranslateActiveWeb() || !isDetailsVisiblyExpandedWeb(detailsEl)) return;
+    const bodyEl = detailsEl.querySelector(":scope > .desktop-step-detail-body .desktop-step-markdown");
+    if (!bodyEl) return;
+    const raw = bodyEl.dataset.rawText ?? bodyEl.textContent ?? "";
+    const parts = splitParagraphsWeb(raw);
+    if (parts.length === 0) return;
+
+    const lang = resolveWebTitleTargetLanguage().bcp47;
+    const blockKey = detailsEl.getAttribute("data-tr-key") || detailsEl.getAttribute("data-step-key") || "";
+    const toSend = [];
+    parts.forEach((p, idx) => {
+      if (!needsStepDetailTranslationWeb(p)) return;
+      const cKey = stepDetailHashKey("tool_body", lang, p);
+      if (stepDetailCache.has(cKey) || stepDetailInFlightSealed.has(cKey)) return;
+      stepDetailInFlightSealed.add(cKey);
+      toSend.push({ id: `md_${idx}`, kind: "tool_body", text: p, cKey });
+    });
+    if (toSend.length === 0) return;
+
+    stepDetailActiveOps.set(blockKey, (stepDetailActiveOps.get(blockKey) || 0) + 1);
+    updateStepDetailBlockVisualWeb(detailsEl);
+    translateStepDetailsOnDemandWeb(toSend.map(({ id, kind, text }) => ({ id, kind, text })), forceManual)
+      .then((res) => {
+        if (forceManual && Object.keys(res).length > 0) {
+          stepDetailShowOriginal.set(blockKey, false);
+        }
+      })
+      .finally(() => {
+        toSend.forEach((x) => stepDetailInFlightSealed.delete(x.cKey));
+        stepDetailActiveOps.set(blockKey, Math.max(0, (stepDetailActiveOps.get(blockKey) || 1) - 1));
+        const liveEl = document.querySelector(`.desktop-step-expandable[data-tr-key="${CSS.escape(blockKey)}"]`) || detailsEl;
+        updateStepDetailBlockVisualWeb(liveEl);
+      });
+  }
+
+  function scheduleOpenToolTitlesTranslationWeb(rootEl) {
+    if (!rootEl || !isStepDetailTranslateActiveWeb()) return;
+    clearTimeout(stepDetailTitleDebounceTimer);
+    stepDetailTitleDebounceTimer = setTimeout(async () => {
+      if (!isStepDetailTranslateActiveWeb()) return;
+      const lang = resolveWebTitleTargetLanguage().bcp47;
+      const nodes = [];
+      const seen = new Set();
+      rootEl.querySelectorAll(".tool-batch-accordion[open] .desktop-translatable-title, .focus-tool-row[open] .desktop-translatable-title").forEach((el) => {
+        const raw = (el.dataset.rawTitle ?? el.textContent ?? "").trim();
+        if (!raw) return;
+        if (el.dataset.rawTitle === undefined) el.dataset.rawTitle = raw;
+        const cached = stepDetailCacheGet("tool_title", lang, raw);
+        if (cached) {
+          if (el.textContent !== cached) el.textContent = cached;
+          return;
+        }
+        if (!needsStepDetailTranslationWeb(raw) || seen.has(raw)) return;
+        seen.add(raw);
+        nodes.push(raw);
+      });
+      if (nodes.length === 0) return;
+      const batch = nodes.map((txt, idx) => ({ id: `tt_${idx}`, kind: "tool_title", text: txt }));
+      const res = await translateStepDetailsOnDemandWeb(batch, false);
+      if (!isStepDetailTranslateActiveWeb() || Object.keys(res).length === 0) return;
+      rootEl.querySelectorAll(".desktop-translatable-title").forEach((el) => {
+        const raw = (el.dataset.rawTitle ?? "").trim();
+        if (!raw) return;
+        const tr = stepDetailCacheGet("tool_title", lang, raw);
+        if (tr && el.textContent !== tr) el.textContent = tr;
+      });
+    }, 280);
+  }
+
+  function hydrateOpenStepDetailsWeb(rootEl, forceVisualRefresh = false) {
+    if (!rootEl) return;
+    const active = isStepDetailTranslateActiveWeb();
+    const lang = resolveWebTitleTargetLanguage().bcp47;
+
+    if (!active) {
+      if (forceVisualRefresh) {
+        rootEl.querySelectorAll(".desktop-translatable-title").forEach((el) => {
+          if (el.dataset.rawTitle !== undefined && el.textContent !== el.dataset.rawTitle) {
+            el.textContent = el.dataset.rawTitle;
+          }
+        });
+        rootEl.querySelectorAll(".desktop-thinking-row, .desktop-step-expandable").forEach((d) => {
+          updateStepDetailBlockVisualWeb(d);
+        });
+      }
+      return;
+    }
+
+    // 1. Update visible titles + schedule uncached titles inside open accordions
+    let hasOpenGroup = false;
+    rootEl.querySelectorAll(".tool-batch-accordion[open], .focus-tool-row[open]").forEach((grp) => {
+      hasOpenGroup = true;
+      grp.querySelectorAll(".desktop-translatable-title").forEach((el) => {
+        const raw = (el.dataset.rawTitle ?? el.textContent ?? "").trim();
+        if (el.dataset.rawTitle === undefined) el.dataset.rawTitle = raw;
+        const cached = stepDetailCacheGet("tool_title", lang, raw);
+        if (cached && el.textContent !== cached) el.textContent = cached;
+      });
+    });
+    if (hasOpenGroup) scheduleOpenToolTitlesTranslationWeb(rootEl);
+
+    // 2. Hydrate & schedule open thinking rows and expandable tool markdown rows
+    rootEl.querySelectorAll(".desktop-thinking-row[open]").forEach((d) => {
+      if (!isDetailsVisiblyExpandedWeb(d)) return;
+      updateStepDetailBlockVisualWeb(d);
+      scheduleThinkingRowTranslationWeb(d, false);
+    });
+    rootEl.querySelectorAll(".desktop-step-expandable[open]").forEach((d) => {
+      if (!isDetailsVisiblyExpandedWeb(d)) return;
+      updateStepDetailBlockVisualWeb(d);
+      scheduleToolMarkdownTranslationWeb(d, false);
+    });
+  }
+
+  function resolveWebTitleTargetLanguage() {
+    const pref = window.I18n?.getPreference?.() || localStorage.getItem("antigravity_language") || "system";
+    if (pref === "en") return { kind: "en", bcp47: "en", englishName: "English", isEnglish: true };
+    if (pref === "zh-Hant") return { kind: "zh-Hant", bcp47: "zh-Hant", englishName: "Traditional Chinese", isEnglish: false };
+    if (pref === "zh-CN") return { kind: "zh-Hans", bcp47: "zh-Hans", englishName: "Simplified Chinese", isEnglish: false };
+    if (pref === "ja") return { kind: "ja", bcp47: "ja", englishName: "Japanese", isEnglish: false };
+    if (pref === "tr") return { kind: "tr", bcp47: "tr", englishName: "Turkish", isEnglish: false };
+
+    const raw = (
+      (navigator.languages && navigator.languages[0]) ||
+      navigator.language ||
+      "en"
+    ).replace(/_/g, "-").trim();
+    const lower = raw.toLowerCase();
+    if (lower === "en" || lower.startsWith("en-")) {
+      return { kind: "en", bcp47: "en", englishName: "English", isEnglish: true };
+    }
+    if (lower.startsWith("zh-hant") || lower.startsWith("zh-tw") || lower.startsWith("zh-hk") || lower.startsWith("zh-mo")) {
+      return { kind: "zh-Hant", bcp47: "zh-Hant", englishName: "Traditional Chinese", isEnglish: false };
+    }
+    if (lower === "zh" || lower.startsWith("zh-")) {
+      return { kind: "zh-Hans", bcp47: "zh-Hans", englishName: "Simplified Chinese", isEnglish: false };
+    }
+    if (lower === "ja" || lower.startsWith("ja-")) {
+      return { kind: "ja", bcp47: "ja", englishName: "Japanese", isEnglish: false };
+    }
+    if (lower === "tr" || lower.startsWith("tr-")) {
+      return { kind: "tr", bcp47: "tr", englishName: "Turkish", isEnglish: false };
+    }
+    const base = lower.split("-")[0] || lower;
+    let displayName = raw;
+    try {
+      if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+        const dn = new Intl.DisplayNames(["en"], { type: "language" });
+        displayName = dn.of(base) || dn.of(raw) || raw;
+      }
+    } catch (_) {}
+    if (displayName) {
+      displayName = displayName.charAt(0).toUpperCase() + displayName.slice(1);
+    }
+    return { kind: "other", bcp47: raw || base, englishName: displayName || raw, isEnglish: false };
+  }
+
+  function p4AI(zhHans, zhHant, en, ja, tr) {
+    return window.I18n?.pick
+      ? window.I18n.pick(zhHans, zhHant, en, ja, tr)
+      : (window.I18n?.isZhHant?.() ? zhHant : (window.I18n?.isZhHans?.() ? zhHans : (window.I18n?.isJa?.() ? ja : (window.I18n?.isTr?.() ? (tr || en) : en))));
+  }
+
+  function localizeAIAssistProviderNameWeb(spec) {
+    const id = String(spec?.id || "").trim().toLowerCase();
+    if (id === "builtin") {
+      return p4AI("Antigravity 内置", "Antigravity 內建", "Antigravity Built-in", "Antigravity 内蔵", "Antigravity Yerleşik");
+    }
+    if (id === "gemini") {
+      return p4AI("Gemini 官方 API", "Gemini 官方 API", "Google Gemini API", "Google Gemini API", "Google Gemini API");
+    }
+    if (id === "openai") {
+      return p4AI("OpenAI 兼容接口", "OpenAI 相容 API", "OpenAI-Compatible API", "OpenAI 互換 API", "OpenAI Uyumlu API");
+    }
+    if (id === "anthropic") {
+      return "Anthropic Claude API";
+    }
+    return spec?.name || id;
+  }
+
+  function getAIAssistProvidersWeb() {
+    if (Array.isArray(aiAssistState.providers) && aiAssistState.providers.length > 0) {
+      return aiAssistState.providers;
+    }
+    return [
+      {
+        id: "openai",
+        name: p4AI("OpenAI 兼容接口", "OpenAI 相容 API", "OpenAI-Compatible API", "OpenAI 互換 API", "OpenAI Uyumlu API"),
+        defaultBaseUrl: "https://api.openai.com/v1",
+        defaultModel: "gpt-6-luna",
+        keyPlaceholder: "sk-...",
+        recommendedModels: ["gpt-6-luna", "deepseek-flash", "qwen3.8-flash", "glm-5.3-flashx"],
+        endpointPresets: [],
+        supportsModelFetch: true,
+        requiresApiKey: true,
+      },
+      {
+        id: "gemini",
+        name: p4AI("Gemini 官方 API", "Gemini 官方 API", "Google Gemini API", "Google Gemini API", "Google Gemini API"),
+        defaultBaseUrl: "https://generativelanguage.googleapis.com",
+        defaultModel: "gemini-flash-lite-latest",
+        keyPlaceholder: "AIza...",
+        recommendedModels: ["gemini-flash-lite-latest", "gemini-3.8-flash", "gemini-flash-latest"],
+        endpointPresets: [],
+        supportsModelFetch: true,
+        requiresApiKey: true,
+      },
+      {
+        id: "anthropic",
+        name: "Anthropic Claude API",
+        defaultBaseUrl: "https://api.anthropic.com",
+        defaultModel: "claude-haiku-5-5",
+        keyPlaceholder: "sk-ant-...",
+        recommendedModels: ["claude-haiku-5-5", "claude-sonnet-5-5"],
+        endpointPresets: [],
+        supportsModelFetch: true,
+        requiresApiKey: true,
+      },
+      {
+        id: "builtin",
+        name: p4AI("Antigravity 内置", "Antigravity 內建", "Antigravity Built-in", "Antigravity 内蔵", "Antigravity Yerleşik"),
+        defaultBaseUrl: "",
+        defaultModel: "",
+        keyPlaceholder: "",
+        recommendedModels: [],
+        endpointPresets: [],
+        supportsModelFetch: false,
+        requiresApiKey: false,
+      },
+    ];
+  }
+
+  function originSlotKeyWeb(mode, baseUrl) {
+    const m = String(mode || "").trim().toLowerCase() || "openai";
+    if (m === "builtin") return "";
+    const providers = getAIAssistProvidersWeb();
+    const spec = providers.find((item) => item.id === m);
+    const fallbackUrl = spec?.defaultBaseUrl || (
+      m === "gemini" ? "https://generativelanguage.googleapis.com"
+        : m === "openai" ? "https://api.openai.com/v1"
+          : m === "anthropic" ? "https://api.anthropic.com"
+            : ""
+    );
+    const effective = String(baseUrl || "").trim() || fallbackUrl;
+    if (!effective) return "";
+    try {
+      const u = new URL(effective);
+      const scheme = u.protocol.replace(":", "").toLowerCase();
+      if (scheme !== "http" && scheme !== "https") return "";
+      const rawHost = (u.hostname || "").toLowerCase().trim();
+      if (!rawHost) return "";
+      const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+      const port = u.port || "";
+      const includePort = Boolean(port) && !((scheme === "https" && port === "443") || (scheme === "http" && port === "80"));
+      const origin = includePort ? `${scheme}://${host}:${port}` : `${scheme}://${host}`;
+      return `${m}|${origin}`;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function getSavedMaskedKeyForSlotWeb(mode, baseUrl) {
+    const slot = originSlotKeyWeb(mode, baseUrl);
+    const slots = aiAssistState.savedKeySlots || {};
+    if (slot && typeof slots[slot] === "string" && slots[slot].trim()) {
+      return slots[slot].trim();
+    }
+    if (Object.keys(slots).length === 0 && aiAssistState.hasCustomApiKey) {
+      const activeMode = String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() || "openai";
+      const activeSlot = originSlotKeyWeb(activeMode, aiAssistState.prefs.customBaseUrl);
+      if (slot && slot === activeSlot) {
+        return aiAssistState.maskedApiKey || "••••••••";
+      }
+    }
+    return "";
+  }
+
+  function getSavedProfileWeb(mode) {
+    const m = String(mode || "").trim().toLowerCase();
+    if (!m || m === "builtin") return null;
+    const savedMode = String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() || "openai";
+    if (m === savedMode) {
+      const u = String(aiAssistState.prefs.customBaseUrl || "").trim();
+      const mod = String(aiAssistState.prefs.customModel || "").trim();
+      if (u || mod) return { baseUrl: u, model: mod };
+    }
+    const prof = aiAssistState.providerProfiles && aiAssistState.providerProfiles[m];
+    if (prof && (String(prof.baseUrl || "").trim() || String(prof.model || "").trim())) {
+      return { baseUrl: String(prof.baseUrl || "").trim(), model: String(prof.model || "").trim() };
+    }
+    return null;
+  }
+
+  function getSavedSlotProfileWeb(mode, baseUrl) {
+    const m = String(mode || "").trim().toLowerCase();
+    if (!m || m === "builtin") return null;
+    const slot = originSlotKeyWeb(m, baseUrl);
+    if (!slot) return null;
+    const channelProf = getSavedProfileWeb(m);
+    if (channelProf && originSlotKeyWeb(m, channelProf.baseUrl) === slot) {
+      return channelProf;
+    }
+    const prof = aiAssistState.slotProfiles && aiAssistState.slotProfiles[slot];
+    if (prof && (String(prof.baseUrl || "").trim() || String(prof.model || "").trim())) {
+      return { baseUrl: String(prof.baseUrl || "").trim(), model: String(prof.model || "").trim() };
+    }
+    return null;
+  }
+
+  function getEngineSummaryLabelWeb() {
+    if (aiAssistState.usingCustomEngine) {
+      const m = String(aiAssistState.prefs.customModel || "").trim();
+      if (m) return m;
+      return aiAssistState.modelName || p4AI("自有 API", "自訂 API", "Custom API", "カスタム API", "Özel API");
+    }
+    if (String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() === "builtin") {
+      return p4AI("Antigravity 内置", "Antigravity 內建", "Antigravity Built-in", "Antigravity 内蔵", "Antigravity Yerleşik");
+    }
+    return p4AI("未配置 API", "未設定 API", "API Not Configured", "API 未設定", "API Yapılandırılmadı");
+  }
+
+  function applyAIAssistStatusResponse(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.prefs && typeof data.prefs === "object") {
+      aiAssistState.prefs = { ...aiAssistState.prefs, ...data.prefs };
+    }
+    if (data.modelName) aiAssistState.modelName = data.modelName;
+    aiAssistState.resolvedLangName = data.resolvedLangName || "";
+    aiAssistState.available = data.available !== false;
+    aiAssistState.rehydrateHookInstalled = Boolean(data.rehydrateHookInstalled);
+    aiAssistState.hasCustomApiKey = Boolean(data.hasCustomApiKey);
+    aiAssistState.maskedApiKey = typeof data.maskedApiKey === "string" ? data.maskedApiKey : "";
+    aiAssistState.savedKeySlots = (data.savedKeySlots && typeof data.savedKeySlots === "object") ? data.savedKeySlots : {};
+    aiAssistState.providerProfiles = (data.providerProfiles && typeof data.providerProfiles === "object") ? data.providerProfiles : {};
+    aiAssistState.nextPromptProviderProfiles = (data.nextPromptProviderProfiles && typeof data.nextPromptProviderProfiles === "object") ? data.nextPromptProviderProfiles : {};
+    aiAssistState.slotProfiles = (data.slotProfiles && typeof data.slotProfiles === "object") ? data.slotProfiles : {};
+    aiAssistState.usingCustomEngine = Boolean(data.usingCustomEngine);
+    if (Array.isArray(data.providers) && data.providers.length > 0) {
+      aiAssistState.providers = data.providers;
+    }
+    if (!aiAssistState.engineDraft.dirty) {
+      aiAssistState.engineDraft.mode = String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() || "openai";
+      aiAssistState.engineDraft.baseUrl = aiAssistState.prefs.customBaseUrl || "";
+      aiAssistState.engineDraft.model = aiAssistState.prefs.customModel || "";
+    }
+  }
+
+  function syncAIAssistUI(syncErrorText = "") {
+    const dev = resolveWebTitleTargetLanguage();
+    const p = aiAssistState.prefs;
+    const showSmartTranslation = !dev.isEnglish;
+    const p4 = p4AI;
+    const summaryEl = document.getElementById("settings-ai-assist-summary");
+    if (summaryEl) {
+      const titleOn = showSmartTranslation && Boolean(p.titleTranslateEnabled);
+      const chapterOn = showSmartTranslation && Boolean(p.chapterTitleTranslateEnabled);
+      const liveStatusOn = showSmartTranslation && Boolean(p.focusTranslateEnabled || p.stepPlanTranslateEnabled);
+      const detailOn = showSmartTranslation && Boolean(p.stepDetailTranslateEnabled);
+      const swarmOn = showSmartTranslation && Boolean(p.swarmTranslateEnabled);
+      const nextOn = Boolean(p.nextPromptEnabled);
+      const rehydrateOn = Boolean(p.postCompactRehydrateEnabled);
+      const count = [titleOn, chapterOn, liveStatusOn, detailOn, swarmOn, nextOn, rehydrateOn].filter(Boolean).length;
+      let label = p4("已关闭", "已關閉", "Off", "オフ", "Kapalı");
+      if (count >= 2) {
+        label = p4(`已开启 ${count} 项`, `已開啟 ${count} 項`, `${count} Enabled`, `${count} 件有効`, `${count} Etkin`);
+      } else if (titleOn) {
+        label = p4("标题翻译", "標題翻譯", "Title Translation", "タイトル翻訳", "Başlık Çevirisi");
+      } else if (chapterOn) {
+        label = p4("导轨翻译", "大綱翻譯", "Outline Translation", "アウトライン翻訳", "Anahat Çevirisi");
+      } else if (liveStatusOn) {
+        label = p4("状态翻译", "狀態翻譯", "Status Translation", "ステータス翻訳", "Durum Çevirisi");
+      } else if (detailOn) {
+        label = p4("步骤翻译", "步驟翻譯", "Step Translation", "ステップ翻訳", "Adım Çevirisi");
+      } else if (swarmOn) {
+        label = p4("蜂群翻译", "蜂群翻譯", "Swarm Translation", "スウォーム翻訳", "Swarm Çevirisi");
+      } else if (nextOn) {
+        label = p4("提示词建议", "提示詞建議", "Prompt Suggestions", "プロンプト提案", "İstem Önerileri");
+      } else if (rehydrateOn) {
+        label = p4("压缩后回灌", "壓縮後回填", "Context Rehydration", "圧縮後コンテキスト復元", "Bağlam Yenileme");
+      } else if (aiAssistState.usingCustomEngine) {
+        label = p4("自有 API", "自訂 API", "Custom API", "カスタム API", "Özel API");
+      }
+      summaryEl.textContent = label;
+    }
+
+    const translationSection = document.getElementById("ai-assist-translation-section");
+    if (translationSection) {
+      translationSection.classList.toggle("hidden", !showSmartTranslation);
+    }
+    if (showSmartTranslation) {
+      const hdr = document.getElementById("ai-assist-translation-header");
+      const titleLbl = document.getElementById("settings-ai-title-label");
+      const titleDesc = document.getElementById("settings-ai-title-desc");
+      const chapterLbl = document.getElementById("settings-ai-chapter-title-label");
+      const chapterDesc = document.getElementById("settings-ai-chapter-title-desc");
+      const liveStatusLbl = document.getElementById("settings-ai-live-status-label");
+      const liveStatusDesc = document.getElementById("settings-ai-live-status-desc");
+      const detailLbl = document.getElementById("settings-ai-step-detail-label");
+      const detailDesc = document.getElementById("settings-ai-step-detail-desc");
+      const swarmLbl = document.getElementById("settings-ai-swarm-label");
+      const swarmDesc = document.getElementById("settings-ai-swarm-desc");
+      const footer = document.getElementById("settings-ai-translation-footer");
+
+      if (dev.kind === "zh-Hant") {
+        if (hdr) hdr.textContent = "智慧翻譯";
+        if (titleLbl) titleLbl.textContent = "對話標題翻譯";
+        if (titleDesc) titleDesc.textContent = "新對話產生英文標題後自動翻譯為繁體中文並覆寫";
+        if (chapterLbl) chapterLbl.textContent = "大綱標題翻譯";
+        if (chapterDesc) chapterDesc.textContent = "開啟對話大綱時將英文章節標題翻譯為繁體中文";
+        if (liveStatusLbl) liveStatusLbl.textContent = "即時狀態翻譯";
+        if (liveStatusDesc) liveStatusDesc.textContent = "將執行中的英文狀態摘要與步驟清單翻譯為繁體中文";
+        if (detailLbl) detailLbl.textContent = "執行步驟翻譯";
+        if (detailDesc) detailDesc.textContent = "展開執行步驟與思考過程時將英文內容翻譯為繁體中文";
+        if (swarmLbl) swarmLbl.textContent = "蜂群介面翻譯";
+        if (swarmDesc) swarmDesc.textContent = "開啟蜂群看板時將英文標題、目標、工作流主題、狀態與協作板訊息翻譯為繁體中文";
+        if (footer) footer.textContent = "對話標題翻譯僅覆寫開啟後的新對話，不更動既有對話；其餘翻譯僅在用戶端顯示譯文，不修改電腦端原始紀錄。";
+      } else if (dev.kind === "zh-Hans") {
+        if (hdr) hdr.textContent = "智能翻译";
+        if (titleLbl) titleLbl.textContent = "会话标题翻译";
+        if (titleDesc) titleDesc.textContent = "新会话生成英文标题后自动翻译为简体中文并覆盖";
+        if (chapterLbl) chapterLbl.textContent = "导轨标题翻译";
+        if (chapterDesc) chapterDesc.textContent = "打开对话大纲时将英文章节标题翻译为简体中文";
+        if (liveStatusLbl) liveStatusLbl.textContent = "实时状态翻译";
+        if (liveStatusDesc) liveStatusDesc.textContent = "将执行中的英文状态摘要与步骤清单翻译为简体中文";
+        if (detailLbl) detailLbl.textContent = "执行步骤翻译";
+        if (detailDesc) detailDesc.textContent = "展开执行步骤与思考过程时将英文内容翻译为简体中文";
+        if (swarmLbl) swarmLbl.textContent = "蜂群界面翻译";
+        if (swarmDesc) swarmDesc.textContent = "打开蜂群看板时将英文标题、目标、工作流主题、状态与协作板消息翻译为简体中文";
+        if (footer) footer.textContent = "会话标题翻译仅覆盖开启后的新会话，不改动已有会话；其余翻译仅在客户端展示译文，不修改桌面端原始记录。";
+      } else if (dev.kind === "ja") {
+        if (hdr) hdr.textContent = "スマート翻訳";
+        if (titleLbl) titleLbl.textContent = "会話タイトルの翻訳";
+        if (titleDesc) titleDesc.textContent = "新しい会話の英語タイトルを日本語に自動翻訳して上書き";
+        if (chapterLbl) chapterLbl.textContent = "アウトライン見出しの翻訳";
+        if (chapterDesc) chapterDesc.textContent = "会話アウトラインを開いた時に英語の見出しを日本語に翻訳";
+        if (liveStatusLbl) liveStatusLbl.textContent = "リアルタイム状況の翻訳";
+        if (liveStatusDesc) liveStatusDesc.textContent = "実行中の英語ステータスとステップ一覧を日本語に翻訳";
+        if (detailLbl) detailLbl.textContent = "実行ステップの翻訳";
+        if (detailDesc) detailDesc.textContent = "実行ステップや思考プロセスを展開した時に英語内容を日本語に翻訳";
+        if (swarmLbl) swarmLbl.textContent = "スウォーム画面の翻訳";
+        if (swarmDesc) swarmDesc.textContent = "スウォームボードの英語タイトル・目標・スレッド・状況・ボード投稿を日本語に翻訳";
+        if (footer) footer.textContent = "会話タイトル翻訳はオン後の新しい会話のみ上書き同期されます（既存会話は変更しません）。その他の翻訳は表示のみで、元の記録は保持されます。";
+      } else if (dev.kind === "tr") {
+        if (hdr) hdr.textContent = "Akıllı Çeviri";
+        if (titleLbl) titleLbl.textContent = "Sohbet Başlığı Çevirisi";
+        if (titleDesc) titleDesc.textContent = "Yeni sohbetlerin İngilizce başlıklarını otomatik olarak Türkçeye çevirip günceller";
+        if (chapterLbl) chapterLbl.textContent = "Anahat Başlığı Çevirisi";
+        if (chapterDesc) chapterDesc.textContent = "Sohbet anahattı açıldığında İngilizce bölüm başlıklarını Türkçeye çevirir";
+        if (liveStatusLbl) liveStatusLbl.textContent = "Canlı Durum Çevirisi";
+        if (liveStatusDesc) liveStatusDesc.textContent = "Çalışma sırasındaki İngilizce durum özetlerini ve adım listelerini Türkçeye çevirir";
+        if (detailLbl) detailLbl.textContent = "Yürütme Adımı Çevirisi";
+        if (detailDesc) detailDesc.textContent = "Adımlar ve düşünce süreci açıldığında İngilizce ayrıntıları Türkçeye çevirir";
+        if (swarmLbl) swarmLbl.textContent = "Swarm Arayüzü Çevirisi";
+        if (swarmDesc) swarmDesc.textContent = "Swarm panosundaki İngilizce başlıkları, hedefleri, akışları, durumları ve pano mesajlarını Türkçeye çevirir";
+        if (footer) footer.textContent = "Başlık çevirisi yalnızca açıldıktan sonraki yeni sohbetleri günceller, mevcut sohbetlere dokunmaz. Diğer çeviriler yalnızca ekranda gösterilir.";
+      } else {
+        const targetName = dev.englishName;
+        if (hdr) hdr.textContent = "Smart Translation";
+        if (titleLbl) titleLbl.textContent = "Conversation Title Translation";
+        if (titleDesc) titleDesc.textContent = `Auto-translate new English titles into ${targetName}`;
+        if (chapterLbl) chapterLbl.textContent = "Outline Chapter Translation";
+        if (chapterDesc) chapterDesc.textContent = `Translate English chapter titles into ${targetName} when opening the outline`;
+        if (liveStatusLbl) liveStatusLbl.textContent = "Live Status Translation";
+        if (liveStatusDesc) liveStatusDesc.textContent = `Translate live working status and step checklists into ${targetName}`;
+        if (detailLbl) detailLbl.textContent = "Execution Step Translation";
+        if (detailDesc) detailDesc.textContent = `Translate English details into ${targetName} when expanding steps and thoughts`;
+        if (swarmLbl) swarmLbl.textContent = "Swarm Board Translation";
+        if (swarmDesc) swarmDesc.textContent = `Translate English swarm titles, goals, threads, statuses, and board posts into ${targetName}`;
+        if (footer) footer.textContent = "Title translation overwrites new conversations going forward without modifying existing ones. Other translations are display-only.";
+      }
+    }
+
+    const chkTitle = document.getElementById("settings-ai-title-translate");
+    if (chkTitle) {
+      chkTitle.checked = Boolean(p.titleTranslateEnabled);
+      chkTitle.disabled = !aiAssistState.available;
+    }
+    const chkChapterTitle = document.getElementById("settings-ai-chapter-title-translate");
+    if (chkChapterTitle) {
+      chkChapterTitle.checked = Boolean(p.chapterTitleTranslateEnabled);
+      chkChapterTitle.disabled = !aiAssistState.available;
+    }
+    const chkLiveStatus = document.getElementById("settings-ai-live-status-translate");
+    if (chkLiveStatus) {
+      chkLiveStatus.checked = Boolean(p.focusTranslateEnabled || p.stepPlanTranslateEnabled);
+      chkLiveStatus.disabled = !aiAssistState.available;
+    }
+    const chkStepDetail = document.getElementById("settings-ai-step-detail-translate");
+    if (chkStepDetail) {
+      chkStepDetail.checked = Boolean(p.stepDetailTranslateEnabled);
+      chkStepDetail.disabled = !aiAssistState.available;
+    }
+    const chkSwarm = document.getElementById("settings-ai-swarm-translate");
+    if (chkSwarm) {
+      chkSwarm.checked = Boolean(p.swarmTranslateEnabled);
+      chkSwarm.disabled = !aiAssistState.available;
+    }
+    const chkNext = document.getElementById("settings-ai-next-prompt");
+    if (chkNext) {
+      chkNext.checked = Boolean(p.nextPromptEnabled);
+      chkNext.disabled = !aiAssistState.available;
+    }
+
+    const chkRehydrate = document.getElementById("settings-ai-rehydrate");
+    if (chkRehydrate) {
+      chkRehydrate.checked = Boolean(p.postCompactRehydrateEnabled);
+    }
+    const rehydrateDesc = document.getElementById("settings-ai-rehydrate-desc");
+    if (rehydrateDesc) {
+      if (p.postCompactRehydrateEnabled && aiAssistState.rehydrateHookInstalled) {
+        rehydrateDesc.textContent = p4(
+          "已在本机 hooks.json 注册生效",
+          "已在本機 hooks.json 註冊生效",
+          "PreInvocation hook installed in hooks.json",
+          "hooks.json に登録済み",
+          "hooks.json içine PreInvocation kancası kuruldu"
+        );
+      } else {
+        rehydrateDesc.textContent = p4(
+          "压缩后保留近期上下文与编辑文件要点",
+          "壓縮後保留近期上下文與編輯檔案要點",
+          "Preserve recent intent & edited files after compaction",
+          "圧縮後の文脈欠落を防ぐネイティブフック",
+          "Sıkıştırma sonrası son bağlamı ve düzenlenen dosyaları koru"
+        );
+      }
+    }
+
+    const modelEl = document.getElementById("settings-ai-model-name");
+    if (modelEl) {
+      modelEl.textContent = getEngineSummaryLabelWeb();
+      modelEl.classList.toggle("is-custom-engine", Boolean(aiAssistState.usingCustomEngine));
+    }
+
+    const engFooter = document.getElementById("settings-ai-engine-footer");
+    if (engFooter) {
+      if (syncErrorText) {
+        engFooter.textContent = syncErrorText;
+      } else if (aiAssistState.usingCustomEngine) {
+        const activeName = aiAssistState.modelName || p4("自定义引擎", "自訂引擎", "Custom", "カスタム", "Özel");
+        engFooter.textContent = p4(
+          `当前已切换至自有 API 通道（${activeName}），由本机网关直连执行，不占用 Antigravity 额度。`,
+          `目前已切換至自訂 API 通道（${activeName}），由本機閘道直連執行，不佔用 Antigravity 額度。`,
+          `Using your custom API engine (${activeName}). Runs through your local gateway without consuming Antigravity quota.`,
+          `独自の API エンジン（${activeName}）を使用中です。Antigravity のクォータを消費せずローカルゲートウェイ経由で実行されます。`,
+          `Özel API motorunuz (${activeName}) kullanılıyor. Antigravity kotasını harcamadan yerel ağ geçidi üzerinden çalışır.`
+        );
+      } else if (!aiAssistState.available) {
+        const isBuiltinExplicit = String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() === "builtin";
+        engFooter.textContent = isBuiltinExplicit
+          ? p4(
+            "当前 Antigravity 版本不支持原生 GetModelResponse，可点进上方切换自有 API Key。",
+            "目前 Antigravity 版本不支援原生 GetModelResponse，可點進上方切換自訂 API Key。",
+            "This Antigravity version does not support native GetModelResponse. Tap above to configure your own API key.",
+            "現在の Antigravity バージョンでは GetModelResponse に対応していません。上から独自の API キーを設定できます。",
+            "Bu Antigravity sürümü yerleşik GetModelResponse desteklemiyor. Kendi API anahtarınızı yapılandırmak için yukarı dokunun."
+          )
+          : p4(
+            "请先点进上方配置自有 API Key 后开启智能翻译（除非手动选择 Antigravity 内置通道，否则不会使用内置接口）。",
+            "請先點進上方設定自訂 API Key 後開啟智慧翻譯（除非手動選擇 Antigravity 內建通道，否則不會使用內建 API）。",
+            "Tap above to configure your own API key first. Antigravity Built-in is never used unless explicitly selected.",
+            "先に上から独自の API キーを設定してください（手動で Antigravity 内蔵を選択しない限り内蔵 API は使用されません）。",
+            "Önce kendi API anahtarınızı yapılandırmak için yukarı dokunun. Açıkça seçilmedikçe Antigravity Yerleşik kullanılmaz."
+          );
+      } else {
+        engFooter.textContent = p4(
+          "当前已手动选择 Antigravity 内置通道；如需独立额度或自定义模型，可点进上方切换自有 API Key。",
+          "目前已手動選擇 Antigravity 內建通道；如需獨立額度或自訂模型，可點進上方切換自訂 API Key。",
+          "Using explicitly selected Antigravity Built-in channel. Tap above to switch to a custom Gemini / OpenAI / Anthropic API key.",
+          "手動選択された Antigravity 内蔵チャネルを使用中です。上から独自の API キーに切り替えられます。",
+          "Açıkça seçilen Antigravity Yerleşik kanalı kullanılıyor. Özel Gemini / OpenAI / Anthropic API anahtarı için yukarı dokunun."
+        );
+      }
+    }
+
+    renderAIAssistEngineSubpage();
+  }
+
+  function invalidateRemoteModelsWeb() {
+    if (aiAssistState.fetchModelsController) {
+      try { aiAssistState.fetchModelsController.abort(); } catch (_) {}
+      aiAssistState.fetchModelsController = null;
+    }
+    aiAssistState.isFetchingModels = false;
+    aiAssistState.remoteModelsError = "";
+    aiAssistState.engineDraft.feedbackOk = null;
+    aiAssistState.engineDraft.feedbackMsg = "";
+    aiAssistState.engineDraft.feedbackLatencyMs = 0;
+  }
+
+  function renderRemoteModelsDialogList() {
+    const listEl = document.getElementById("ai-remote-models-list");
+    const statusEl = document.getElementById("ai-remote-models-status");
+    const titleEl = document.getElementById("ai-models-dialog-title");
+    const refreshBtn = document.getElementById("btn-ai-remote-models-refresh");
+    const searchInput = document.getElementById("ai-remote-models-search");
+    if (titleEl) titleEl.textContent = p4AI("选择可用模型", "選擇可用模型", "Select Model", "モデルを選択", "Model Seç");
+    if (refreshBtn) {
+      refreshBtn.textContent = aiAssistState.isFetchingModels
+        ? p4AI("拉取中...", "取得中...", "Fetching...", "取得中...", "Getiriliyor...")
+        : p4AI("刷新", "重新整理", "Refresh", "更新", "Yenile");
+      refreshBtn.disabled = aiAssistState.isFetchingModels;
+    }
+    if (searchInput) {
+      searchInput.placeholder = p4AI("搜索模型 ID...", "搜尋模型 ID...", "Search model ID...", "モデル ID を検索...", "Model ID ara...");
+    }
+    if (statusEl) {
+      statusEl.textContent = aiAssistState.remoteModelsError || "";
+      statusEl.classList.toggle("hidden", !aiAssistState.remoteModelsError);
+    }
+    if (!listEl) return;
+    const q = String(searchInput?.value || "").trim().toLowerCase();
+    const models = Array.isArray(aiAssistState.remoteModels) ? aiAssistState.remoteModels : [];
+    const filtered = q
+      ? models.filter((m) => String(m.id || "").toLowerCase().includes(q) || String(m.name || "").toLowerCase().includes(q))
+      : models;
+
+    listEl.textContent = "";
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "ai-models-empty";
+      empty.textContent = aiAssistState.isFetchingModels
+        ? p4AI("正在拉取模型列表...", "正在取得模型清單...", "Fetching models...", "モデル一覧を取得中...", "Modeller getiriliyor...")
+        : p4AI("无匹配模型", "無符合的模型", "No matching models", "一致するモデルがありません", "Eşleşen model yok");
+      listEl.appendChild(empty);
+      return;
+    }
+
+    const currentModel = String(aiAssistState.engineDraft.model || "").trim();
+    const frag = document.createDocumentFragment();
+    for (const item of filtered) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ai-models-item" + (currentModel === item.id ? " is-selected" : "");
+      const left = document.createElement("div");
+      left.className = "ai-models-item-text";
+      const idEl = document.createElement("div");
+      idEl.className = "ai-models-item-id";
+      idEl.textContent = item.id || "";
+      left.appendChild(idEl);
+      if (item.name && item.name !== item.id) {
+        const nameEl = document.createElement("div");
+        nameEl.className = "ai-models-item-name";
+        nameEl.textContent = item.name;
+        left.appendChild(nameEl);
+      }
+      btn.appendChild(left);
+      if (currentModel === item.id) {
+        const check = document.createElement("span");
+        check.className = "ai-models-item-check";
+        check.textContent = "✓";
+        btn.appendChild(check);
+      }
+      btn.addEventListener("click", () => {
+        aiAssistState.engineDraft.dirty = true;
+        aiAssistState.engineDraft.model = item.id || "";
+        aiAssistState.engineDraft.feedbackOk = null;
+        aiAssistState.engineDraft.feedbackMsg = "";
+        const modelInput = document.getElementById("settings-ai-model-input");
+        if (modelInput) modelInput.value = aiAssistState.engineDraft.model;
+        renderAIAssistEngineSubpage();
+        const dlg = document.getElementById("dialog-ai-remote-models");
+        if (dlg?.open) dlg.close();
+      });
+      frag.appendChild(btn);
+    }
+    listEl.appendChild(frag);
+  }
+
+  async function fetchRemoteModelsWeb(openDialogOnSuccess = true) {
+    const draft = aiAssistState.engineDraft;
+    if (draft.mode === "builtin") return;
+    if (aiAssistState.fetchModelsController) {
+      try { aiAssistState.fetchModelsController.abort(); } catch (_) {}
+    }
+    const controller = new AbortController();
+    aiAssistState.fetchModelsController = controller;
+    const modeSnap = draft.mode;
+    const urlSnap = String(draft.baseUrl || "").trim();
+    const targetSlot = originSlotKeyWeb(modeSnap, urlSnap);
+    aiAssistState.isFetchingModels = true;
+    aiAssistState.remoteModelsError = "";
+    renderAIAssistEngineSubpage();
+    renderRemoteModelsDialogList();
+
+    try {
+      const payload = { engineMode: modeSnap, customBaseUrl: urlSnap };
+      const k = String(draft.apiKey || "").trim();
+      if (k) payload.customApiKey = k;
+      const resp = await fetch("/gateway/ai-assist/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (controller.signal.aborted) return;
+      if (modeSnap !== aiAssistState.engineDraft.mode || targetSlot !== originSlotKeyWeb(aiAssistState.engineDraft.mode, aiAssistState.engineDraft.baseUrl)) {
+        return;
+      }
+      aiAssistState.isFetchingModels = false;
+      aiAssistState.fetchModelsController = null;
+      if (!resp.ok) {
+        aiAssistState.remoteModelsError = data?.error || `HTTP ${resp.status}`;
+      } else if (data?.error && (!Array.isArray(data.models) || data.models.length === 0)) {
+        aiAssistState.remoteModelsError = data.error;
+      } else {
+        aiAssistState.remoteModels = Array.isArray(data.models) ? data.models : [];
+        aiAssistState.remoteModelsSlotKey = targetSlot;
+        aiAssistState.remoteModelsError = data?.error || (aiAssistState.remoteModels.length === 0
+          ? p4AI("未获取到可用模型", "未取得可用模型", "No models returned", "利用可能なモデルが見つかりませんでした", "Kullanılabilir model bulunamadı")
+          : "");
+        if (openDialogOnSuccess && aiAssistState.remoteModels.length > 0) {
+          const dlg = document.getElementById("dialog-ai-remote-models");
+          const searchInput = document.getElementById("ai-remote-models-search");
+          if (searchInput) searchInput.value = "";
+          renderRemoteModelsDialogList();
+          if (dlg && !dlg.open) dlg.showModal();
+        }
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      aiAssistState.isFetchingModels = false;
+      aiAssistState.fetchModelsController = null;
+      aiAssistState.remoteModelsError = err?.message || p4AI("拉取模型列表失败", "取得模型清單失敗", "Failed to fetch models", "モデル一覧の取得に失敗しました", "Modeller getirilemedi");
+    }
+    renderAIAssistEngineSubpage();
+    renderRemoteModelsDialogList();
+  }
+
+  function renderAIAssistEngineSubpage() {
+    const root = document.getElementById("settings-sub-ai-assist-engine");
+    if (!root) return;
+    const draft = aiAssistState.engineDraft;
+    const providers = getAIAssistProvidersWeb();
+    const spec = providers.find((item) => item.id === draft.mode) || providers[0];
+    const currentSlot = originSlotKeyWeb(draft.mode, draft.baseUrl);
+    const slotMasked = getSavedMaskedKeyForSlotWeb(draft.mode, draft.baseUrl);
+    const hasCachedForSlot = aiAssistState.remoteModels.length > 0 && aiAssistState.remoteModelsSlotKey === currentSlot;
+
+    const selectEl = document.getElementById("settings-ai-engine-mode");
+    if (selectEl) {
+      const labeled = providers.map((x) => ({ id: x.id, label: localizeAIAssistProviderNameWeb(x) }));
+      const sig = labeled.map((x) => `${x.id}:${x.label}`).join("|");
+      if (selectEl.dataset.providersSig !== sig) {
+        selectEl.dataset.providersSig = sig;
+        selectEl.textContent = "";
+        for (const item of labeled) {
+          const opt = document.createElement("option");
+          opt.value = item.id;
+          opt.textContent = item.label;
+          selectEl.appendChild(opt);
+        }
+      }
+      if (selectEl.value !== draft.mode) {
+        selectEl.value = draft.mode;
+      }
+    }
+
+    const activeModelEl = document.getElementById("settings-ai-engine-active-model");
+    if (activeModelEl) activeModelEl.textContent = getEngineSummaryLabelWeb();
+
+    const builtinNoticeEl = document.getElementById("ai-engine-builtin-notice");
+    if (builtinNoticeEl) {
+      const showBuiltinNotice = draft.mode === "builtin";
+      builtinNoticeEl.classList.toggle("hidden", !showBuiltinNotice);
+      if (showBuiltinNotice) {
+        builtinNoticeEl.textContent = p4AI(
+          "说明：Antigravity 内置引擎通过本地 language_server 的 GetModelResponse RPC 调用轻量模型执行翻译/推理，会消耗少量 Antigravity 订阅额度。如果您担心额度或账号风控风险，建议选择 OpenAI 兼容、Gemini 或 Anthropic 等自定义推理/翻译引擎。",
+          "說明：Antigravity 內建引擎透過本機 language_server 的 GetModelResponse RPC 呼叫輕量模型執行翻譯／推理，會消耗少量 Antigravity 訂閱額度。如果您擔心額度或帳號風控風險，建議選擇 OpenAI 相容、Gemini 或 Anthropic 等自訂推理／翻譯引擎。",
+          "Note: Antigravity Built-in calls a lightweight model via the local language_server GetModelResponse RPC and consumes a small amount of your Antigravity subscription quota. If you are concerned about quota usage or account risk, choose a custom inference/translation engine (OpenAI-compatible, Gemini, or Anthropic).",
+          "注意：Antigravity 内蔵エンジンはローカル language_server の GetModelResponse RPC を通じて軽量モデルを呼び出し、Antigravity サブスクリプション枠を少量消費します。枠消費やアカウントリスクが気になる場合は、OpenAI 互換・Gemini・Anthropic などのカスタム推論／翻訳エンジンをご利用ください。",
+          "Not: Antigravity Dahili motoru, yerel language_server üzerindeki GetModelResponse RPC çağrısıyla hafif bir model kullanır ve Antigravity abonelik kotanızdan az miktarda tüketir. Kota tüketimi veya hesap riski konusunda endişeliyseniz OpenAI uyumlu, Gemini veya Anthropic gibi özel bir çıkarım/çeviri motoru seçebilirsiniz."
+        );
+      }
+    }
+
+    const switchWrap = document.getElementById("ai-engine-switch-builtin-wrap");
+    const switchBtn = document.getElementById("btn-ai-engine-switch-builtin");
+    const savedIsBuiltin = String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() === "builtin";
+    if (switchWrap) {
+      switchWrap.classList.toggle("hidden", !(draft.mode === "builtin" && !savedIsBuiltin));
+    }
+    if (switchBtn) {
+      switchBtn.disabled = draft.busy;
+      switchBtn.textContent = p4AI("切换为 Antigravity 内置通道", "切換為 Antigravity 內建通道", "Use Antigravity Built-in", "Antigravity 内蔵を使用する", "Antigravity Yerleşik Kullan");
+    }
+
+    const draftNoteEl = document.getElementById("settings-ai-engine-draft-note");
+    if (draftNoteEl) {
+      draftNoteEl.textContent = p4AI(
+        "切换服务商仅编辑草稿，不会自动覆盖网关配置；确认后点击下方按钮保存生效。",
+        "切換服務商僅編輯草稿，不會自動覆寫閘道設定；確認後點擊下方按鈕儲存生效。",
+        "Switching providers only edits your local draft and never auto-saves. Click Save below to apply.",
+        "プロバイダーの切り替えは下書きのみを変更し、自動保存しません。下のボタンで保存してください。",
+        "Sağlayıcı değiştirmek yalnızca yerel taslağı düzenler, otomatik kaydetmez. Uygulamak için aşağıdan Kaydet'e tıklayın."
+      );
+    }
+
+    const customWrap = document.getElementById("ai-engine-custom-fields");
+    if (customWrap) customWrap.classList.toggle("hidden", draft.mode === "builtin");
+
+    // Endpoint presets
+    const presetsWrap = document.getElementById("ai-engine-presets-wrap");
+    const presetsList = document.getElementById("ai-engine-presets-list");
+    const presets = Array.isArray(spec?.endpointPresets) ? spec.endpointPresets : [];
+    if (presetsWrap) presetsWrap.classList.toggle("hidden", presets.length === 0);
+    if (presetsList) {
+      presetsList.textContent = "";
+      for (const preset of presets) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const isActive = String(draft.baseUrl || "").trim().toLowerCase() === String(preset.baseUrl || "").trim().toLowerCase();
+        btn.className = "ai-engine-pill" + (isActive ? " is-active" : "");
+        btn.textContent = preset.label || preset.id;
+        btn.addEventListener("click", () => {
+          draft.dirty = true;
+          const slotSaved = getSavedSlotProfileWeb(draft.mode, preset.baseUrl || "");
+          draft.baseUrl = (slotSaved && slotSaved.baseUrl) ? slotSaved.baseUrl : (preset.baseUrl || "");
+          const restoredModel = (slotSaved && slotSaved.model) ? slotSaved.model : (preset.defaultModel || "");
+          if (restoredModel) draft.model = restoredModel;
+          draft.apiKey = "";
+          invalidateRemoteModelsWeb();
+          const urlInput = document.getElementById("settings-ai-base-url");
+          const modelInput = document.getElementById("settings-ai-model-input");
+          const keyInput = document.getElementById("settings-ai-api-key");
+          if (urlInput) urlInput.value = draft.baseUrl;
+          if (modelInput) modelInput.value = draft.model;
+          if (keyInput) keyInput.value = "";
+          renderAIAssistEngineSubpage();
+        });
+        presetsList.appendChild(btn);
+      }
+    }
+
+    // API Key badge, clear button, placeholder, visibility toggle
+    const keyBadge = document.getElementById("ai-engine-key-badge");
+    const keyClearBtn = document.getElementById("btn-ai-engine-key-clear");
+    if (keyBadge) {
+      if (slotMasked) {
+        keyBadge.textContent = p4AI(`已保存 ${slotMasked}`, `已儲存 ${slotMasked}`, `Saved ${slotMasked}`, `保存済み ${slotMasked}`, `Kayıtlı ${slotMasked}`);
+        keyBadge.classList.add("is-saved");
+      } else {
+        keyBadge.textContent = spec?.requiresApiKey === false
+          ? p4AI("可选", "選填", "Optional", "任意", "İsteğe bağlı")
+          : p4AI("本域未保存", "此網域未儲存", "Not saved for host", "このホストは未保存", "Bu host için kayıtlı değil");
+        keyBadge.classList.remove("is-saved");
+      }
+    }
+    if (keyClearBtn) {
+      keyClearBtn.classList.toggle("hidden", !slotMasked);
+      keyClearBtn.disabled = draft.busy;
+      keyClearBtn.textContent = p4AI("清除", "清除", "Clear", "消去", "Temizle");
+    }
+
+    const keyInput = document.getElementById("settings-ai-api-key");
+    if (keyInput) {
+      keyInput.type = draft.showKey ? "text" : "password";
+      if (document.activeElement !== keyInput && keyInput.value !== draft.apiKey) {
+        keyInput.value = draft.apiKey;
+      }
+      keyInput.placeholder = slotMasked
+        ? p4AI("已保存在本机网关，留空仅在同域名复用", "已儲存在本機閘道，留空僅於同網域沿用", "Saved locally; leave blank for same host", "保存済み（同一ホストは空欄で再利用）", "Yerelde kayıtlı; aynı host için boş bırakın")
+        : (spec?.requiresApiKey === false
+          ? p4AI("可选（本地服务通常无需 Key）", "選填（本機服務通常無需 Key）", "Optional for local endpoints", "任意（ローカルサービスでは通常不要）", "Yerel uç noktalar için isteğe bağlı")
+          : (spec?.keyPlaceholder || "sk-..."));
+    }
+    const keyToggleBtn = document.getElementById("btn-ai-key-toggle");
+    if (keyToggleBtn) {
+      keyToggleBtn.textContent = draft.showKey
+        ? p4AI("隐藏", "隱藏", "Hide", "隠す", "Gizle")
+        : p4AI("显示", "顯示", "Show", "表示", "Göster");
+    }
+
+    const urlInput = document.getElementById("settings-ai-base-url");
+    if (urlInput) {
+      if (document.activeElement !== urlInput && urlInput.value !== draft.baseUrl) {
+        urlInput.value = draft.baseUrl;
+      }
+      urlInput.placeholder = spec?.defaultBaseUrl || "https://...";
+    }
+
+    const modelInput = document.getElementById("settings-ai-model-input");
+    if (modelInput) {
+      if (document.activeElement !== modelInput && modelInput.value !== draft.model) {
+        modelInput.value = draft.model;
+      }
+      modelInput.placeholder = spec?.defaultModel || "model-id";
+    }
+
+    const fetchBtn = document.getElementById("btn-ai-fetch-models");
+    if (fetchBtn) {
+      fetchBtn.classList.toggle("hidden", !spec?.supportsModelFetch);
+      fetchBtn.disabled = aiAssistState.isFetchingModels;
+      if (aiAssistState.isFetchingModels) {
+        fetchBtn.textContent = p4AI("拉取中...", "取得中...", "Fetching...", "取得中...", "Getiriliyor...");
+      } else if (hasCachedForSlot) {
+        fetchBtn.textContent = p4AI(
+          `选择模型 (${aiAssistState.remoteModels.length})`,
+          `選擇模型 (${aiAssistState.remoteModels.length})`,
+          `Pick Model (${aiAssistState.remoteModels.length})`,
+          `モデル選択 (${aiAssistState.remoteModels.length})`,
+          `Model Seç (${aiAssistState.remoteModels.length})`
+        );
+      } else {
+        fetchBtn.textContent = p4AI("拉取可用模型", "取得可用模型", "Fetch Models", "モデル一覧を取得", "Modelleri Getir");
+      }
+    }
+
+    const fetchErrEl = document.getElementById("ai-engine-fetch-error");
+    if (fetchErrEl) {
+      fetchErrEl.textContent = aiAssistState.remoteModelsError || "";
+      fetchErrEl.classList.toggle("hidden", !aiAssistState.remoteModelsError);
+    }
+
+    const recList = document.getElementById("ai-engine-rec-models");
+    if (recList) {
+      recList.textContent = "";
+      const recs = Array.isArray(spec?.recommendedModels) ? spec.recommendedModels : [];
+      for (const rec of recs) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const isActive = String(draft.model || "").trim() === rec;
+        btn.className = "ai-engine-pill mono" + (isActive ? " is-active" : "");
+        btn.textContent = rec;
+        btn.addEventListener("click", () => {
+          draft.dirty = true;
+          draft.model = rec;
+          draft.feedbackOk = null;
+          draft.feedbackMsg = "";
+          if (modelInput) modelInput.value = rec;
+          renderAIAssistEngineSubpage();
+        });
+        recList.appendChild(btn);
+      }
+    }
+
+    const saveBtn = document.getElementById("btn-ai-engine-save");
+    const saveTestBtn = document.getElementById("btn-ai-engine-save-test");
+    if (saveBtn) {
+      saveBtn.disabled = draft.busy;
+      saveBtn.textContent = p4AI("仅保存", "僅儲存", "Save", "保存のみ", "Kaydet");
+    }
+    if (saveTestBtn) {
+      saveTestBtn.disabled = draft.busy;
+      saveTestBtn.textContent = draft.busy
+        ? p4AI("测试中...", "測試中...", "Testing...", "テスト中...", "Test ediliyor...")
+        : p4AI("保存并测试", "儲存並測試", "Save & Test", "保存してテスト", "Kaydet ve Test Et");
+    }
+
+    const subFooter = document.getElementById("settings-ai-engine-sub-footer");
+    if (subFooter) {
+      subFooter.textContent = p4AI(
+        "API Key 仅保存在本机网关配置文件（~/.multigravity/ai_assist_prefs.json，权限 0600），按服务商与域名隔离存储且不回传明文；切换服务商或地址后需重新配置对应凭据。",
+        "API Key 僅儲存在本機閘道設定檔（~/.multigravity/ai_assist_prefs.json，權限 0600），依服務商與網域隔離儲存且不回傳明文；切換服務商或端點位址後需重新設定對應憑證。",
+        "API keys are stored only in your local gateway file (~/.multigravity/ai_assist_prefs.json, chmod 0600), isolated per provider & host, and never echoed in cleartext.",
+        "API キーはローカルゲートウェイの設定ファイル（~/.multigravity/ai_assist_prefs.json、権限 0600）にプロバイダー・ホスト別に分離保存され、平文では返却されません。",
+        "API anahtarları yalnızca yerel ağ geçidi dosyasında (~/.multigravity/ai_assist_prefs.json, chmod 0600) sağlayıcı ve host bazında izole saklanır, açık metin olarak geri gönderilmez."
+      );
+    }
+
+    const banner = document.getElementById("ai-engine-test-banner");
+    if (banner) {
+      if (draft.feedbackMsg) {
+        const suffix = draft.feedbackOk && draft.feedbackLatencyMs > 0 ? ` (${draft.feedbackLatencyMs} ms)` : "";
+        banner.textContent = `${draft.feedbackOk ? "✓ " : "✕ "}${draft.feedbackMsg}${suffix}`;
+        banner.classList.remove("hidden", "is-success", "is-error");
+        banner.classList.add(draft.feedbackOk ? "is-success" : "is-error");
+      } else {
+        banner.classList.add("hidden");
+      }
+    }
+  }
+
+  async function submitEnginePatchWeb(patchObj, isTest = false) {
+    const draft = aiAssistState.engineDraft;
+    if (draft.busy) return;
+    draft.busy = true;
+    draft.feedbackOk = null;
+    draft.feedbackMsg = "";
+    draft.feedbackLatencyMs = 0;
+    renderAIAssistEngineSubpage();
+
+    const res = await window.AIAssist.patch(patchObj, { optimistic: false });
+    draft.busy = false;
+    if (res.ok) {
+      draft.apiKey = "";
+      draft.dirty = false;
+      draft.mode = String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() || "openai";
+      draft.baseUrl = aiAssistState.prefs.customBaseUrl || "";
+      draft.model = aiAssistState.prefs.customModel || "";
+      const keyInput = document.getElementById("settings-ai-api-key");
+      if (keyInput) keyInput.value = "";
+      if (isTest && typeof res.data?.testOk === "boolean") {
+        draft.feedbackOk = res.data.testOk;
+        draft.feedbackLatencyMs = Number(res.data.testLatencyMs) || 0;
+        draft.feedbackMsg = res.data.testMessage || (
+          res.data.testOk
+            ? p4AI("连接测试成功", "連線測試成功", "Connection verified", "接続テストに成功しました", "Bağlantı doğrulandı")
+            : p4AI("连接测试失败", "連線測試失敗", "Connection test failed", "接続テストに失敗しました", "Bağlantı testi başarısız")
+        );
+      } else {
+        draft.feedbackOk = true;
+        draft.feedbackMsg = p4AI("配置已保存到本机网关", "設定已儲存至本機閘道", "Saved to local gateway", "ローカルゲートウェイに保存しました", "Yerel ağ geçidine kaydedildi");
+      }
+    } else {
+      draft.feedbackOk = false;
+      draft.feedbackMsg = res.error || p4AI("保存失败，请检查网关连接", "儲存失敗，請檢查閘道連線", "Save failed. Check gateway connection.", "保存に失敗しました。ゲートウェイ接続を確認してください。", "Kaydetme başarısız. Ağ geçidi bağlantısını kontrol edin.");
+    }
+    renderAIAssistEngineSubpage();
+  }
+
+  window.AIAssist = {
+    getTargetLangTag() {
+      return resolveWebTitleTargetLanguage().bcp47;
+    },
+    isStepDetailTranslateActive() {
+      return isStepDetailTranslateActiveWeb();
+    },
+    isSwarmTranslateActive() {
+      return isSwarmTranslateActiveWeb();
+    },
+    needsStepDetailTranslation(raw) {
+      return needsStepDetailTranslationWeb(raw);
+    },
+    getCachedStepDetail(kind, rawText) {
+      if (!isStepDetailTranslateActiveWeb()) return null;
+      return stepDetailCacheGet(kind, resolveWebTitleTargetLanguage().bcp47, rawText);
+    },
+    renderTranslatedParagraphs(kind, rawText, blockKey) {
+      return renderTranslatedParagraphsWeb(kind, rawText, blockKey);
+    },
+    buildPillHtml(blockKey, kind, hasTr) {
+      const isLoading = (stepDetailActiveOps.get(blockKey) || 0) > 0;
+      const showOrig = Boolean(stepDetailShowOriginal.get(blockKey));
+      const activeCls = hasTr && !showOrig ? " is-active" : "";
+      return `<button type="button" class="step-tr-pill${activeCls}" data-action="toggle-step-tr" data-tr-kind="${kind}" data-tr-key="${blockKey}">${buildStepTrPillInnerHtml(isLoading, hasTr, showOrig)}</button>`;
+    },
+    hydrateOpenStepDetails(rootEl, forceVisualRefresh = false) {
+      hydrateOpenStepDetailsWeb(rootEl, forceVisualRefresh);
+    },
+    mountEngineSubpage() {
+      aiAssistState.engineDraft.dirty = false;
+      aiAssistState.engineDraft.apiKey = "";
+      aiAssistState.engineDraft.showKey = false;
+      aiAssistState.engineDraft.feedbackOk = null;
+      aiAssistState.engineDraft.feedbackMsg = "";
+      aiAssistState.engineDraft.feedbackLatencyMs = 0;
+      aiAssistState.engineDraft.mode = String(aiAssistState.prefs.engineMode || "").trim().toLowerCase() || "openai";
+      aiAssistState.engineDraft.baseUrl = aiAssistState.prefs.customBaseUrl || "";
+      aiAssistState.engineDraft.model = aiAssistState.prefs.customModel || "";
+      aiAssistState.remoteModelsError = "";
+      renderAIAssistEngineSubpage();
+      this.refresh();
+    },
+    unmountEngineSubpage() {
+      invalidateRemoteModelsWeb();
+      aiAssistState.engineDraft.apiKey = "";
+      aiAssistState.engineDraft.showKey = false;
+      aiAssistState.engineDraft.dirty = false;
+      const dlg = document.getElementById("dialog-ai-remote-models");
+      if (dlg?.open) dlg.close();
+    },
+    async refresh(force = false) {
+      try {
+        let data = null;
+        if (typeof window.__MGY_FETCH_AI_PREFS__ === "function") {
+          data = await window.__MGY_FETCH_AI_PREFS__(force);
+        } else {
+          const resp = await fetch("/gateway/ai-assist/prefs");
+          if (resp && resp.ok) data = await resp.json();
+        }
+        if (data) {
+          applyAIAssistStatusResponse(data);
+        }
+      } catch (_) {}
+      syncAIAssistUI();
+      hydrateOpenStepDetailsWeb(document.getElementById("messages-stream"), true);
+    },
+    async patch(patchObj, opts = {}) {
+      const optimistic = opts.optimistic !== false;
+      const prev = { ...aiAssistState.prefs };
+      if (optimistic) {
+        aiAssistState.prefs = { ...aiAssistState.prefs, ...patchObj };
+        syncAIAssistUI();
+        hydrateOpenStepDetailsWeb(document.getElementById("messages-stream"), true);
+      }
+      try {
+        const resp = await fetch("/gateway/ai-assist/prefs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patchObj),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp || !resp.ok) {
+          const errMsg = data?.error || (typeof t === "function" ? t("同步失败，请稍后重试") : "同步失败，请稍后重试");
+          if (optimistic) {
+            aiAssistState.prefs = prev;
+            syncAIAssistUI(errMsg);
+            hydrateOpenStepDetailsWeb(document.getElementById("messages-stream"), true);
+          }
+          return { ok: false, error: errMsg, data };
+        }
+        applyAIAssistStatusResponse(data);
+        if (data && typeof data === "object") {
+          window.__MGY_AI_PREFS_CACHE__ = { data, at: Date.now() };
+          window.__MGY_AI_PREFS_PROMISE__ = null;
+        }
+        syncAIAssistUI();
+        hydrateOpenStepDetailsWeb(document.getElementById("messages-stream"), true);
+        return { ok: true, data };
+      } catch (_) {
+        const errMsg = typeof t === "function" ? t("同步失败，请检查网关连接") : "同步失败，请检查网关连接";
+        if (optimistic) {
+          aiAssistState.prefs = prev;
+          syncAIAssistUI(errMsg);
+          hydrateOpenStepDetailsWeb(document.getElementById("messages-stream"), true);
+        }
+        return { ok: false, error: errMsg };
+      }
+    },
+  };
+
+  // Delegated capture-phase toggle & pill click listeners on #messages-stream for lazy on-expand translation
+  const streamElForStepTr = document.getElementById("messages-stream");
+  if (streamElForStepTr && streamElForStepTr.dataset.stepTrBound !== "1") {
+    streamElForStepTr.dataset.stepTrBound = "1";
+    streamElForStepTr.addEventListener("toggle", (e) => {
+      const el = e.target;
+      if (!(el instanceof HTMLDetailsElement)) return;
+      if (!isStepDetailTranslateActiveWeb()) return;
+      if (!el.open) {
+        const key = el.getAttribute("data-tr-key") || el.getAttribute("data-step-key") || "";
+        const tid = stepDetailTailTimers.get(key);
+        if (tid) {
+          clearTimeout(tid);
+          stepDetailTailTimers.delete(key);
+        }
+        return;
+      }
+      if (el.classList.contains("tool-batch-accordion") || el.classList.contains("focus-tool-row")) {
+        hydrateOpenStepDetailsWeb(el, false);
+      } else if (el.classList.contains("desktop-thinking-row")) {
+        updateStepDetailBlockVisualWeb(el);
+        scheduleThinkingRowTranslationWeb(el, false);
+      } else if (el.classList.contains("desktop-step-expandable")) {
+        updateStepDetailBlockVisualWeb(el);
+        scheduleToolMarkdownTranslationWeb(el, false);
+      }
+    }, true);
+
+    streamElForStepTr.addEventListener("click", (e) => {
+      const pill = e.target?.closest?.(".step-tr-pill");
+      if (!pill) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const detailsEl = pill.closest("details.desktop-thinking-row, details.desktop-step-expandable");
+      if (!detailsEl || !isStepDetailTranslateActiveWeb()) return;
+      const isThink = detailsEl.classList.contains("desktop-thinking-row");
+      const kind = isThink ? "thought" : "tool_body";
+      const blockKey = detailsEl.getAttribute("data-tr-key") || detailsEl.getAttribute("data-step-key") || "";
+      const bodyEl = isThink
+        ? detailsEl.querySelector(":scope > .desktop-thinking-body")
+        : detailsEl.querySelector(":scope > .desktop-step-detail-body .desktop-step-markdown");
+      const raw = bodyEl?.dataset.rawText ?? bodyEl?.textContent ?? "";
+      const { hasTr } = renderTranslatedParagraphsWeb(kind, raw, blockKey);
+      if (hasTr) {
+        stepDetailShowOriginal.set(blockKey, !Boolean(stepDetailShowOriginal.get(blockKey)));
+        updateStepDetailBlockVisualWeb(detailsEl);
+      } else if ((stepDetailActiveOps.get(blockKey) || 0) === 0) {
+        if (isThink) scheduleThinkingRowTranslationWeb(detailsEl, true);
+        else scheduleToolMarkdownTranslationWeb(detailsEl, true);
+      }
+    });
+  }
+
+  document.getElementById("settings-ai-title-translate")?.addEventListener("change", (e) => {
+    const enabled = Boolean(e.target.checked);
+    const dev = resolveWebTitleTargetLanguage();
+    const patch = { titleTranslateEnabled: enabled };
+    if (enabled && !dev.isEnglish) {
+      patch.titleTranslateLang = dev.bcp47;
+      patch.titleTranslateLangName = dev.englishName;
+    }
+    window.AIAssist.patch(patch);
+  });
+  document.getElementById("settings-ai-chapter-title-translate")?.addEventListener("change", (e) => {
+    const enabled = Boolean(e.target.checked);
+    const dev = resolveWebTitleTargetLanguage();
+    const patch = { chapterTitleTranslateEnabled: enabled };
+    if (enabled && !dev.isEnglish) {
+      patch.titleTranslateLang = dev.bcp47;
+      patch.titleTranslateLangName = dev.englishName;
+    }
+    window.AIAssist.patch(patch);
+  });
+  document.getElementById("settings-ai-live-status-translate")?.addEventListener("change", (e) => {
+    const enabled = Boolean(e.target.checked);
+    const dev = resolveWebTitleTargetLanguage();
+    const patch = { focusTranslateEnabled: enabled, stepPlanTranslateEnabled: enabled };
+    if (enabled && !dev.isEnglish) {
+      patch.titleTranslateLang = dev.bcp47;
+      patch.titleTranslateLangName = dev.englishName;
+    }
+    window.AIAssist.patch(patch);
+  });
+  document.getElementById("settings-ai-step-detail-translate")?.addEventListener("change", (e) => {
+    const enabled = Boolean(e.target.checked);
+    const dev = resolveWebTitleTargetLanguage();
+    const patch = { stepDetailTranslateEnabled: enabled };
+    if (enabled && !dev.isEnglish) {
+      patch.titleTranslateLang = dev.bcp47;
+      patch.titleTranslateLangName = dev.englishName;
+    }
+    window.AIAssist.patch(patch);
+  });
+  document.getElementById("settings-ai-swarm-translate")?.addEventListener("change", (e) => {
+    const enabled = Boolean(e.target.checked);
+    const dev = resolveWebTitleTargetLanguage();
+    const patch = { swarmTranslateEnabled: enabled };
+    if (enabled && !dev.isEnglish) {
+      patch.titleTranslateLang = dev.bcp47;
+      patch.titleTranslateLangName = dev.englishName;
+    }
+    window.AIAssist.patch(patch).finally(() => {
+      if (typeof SwarmManager !== "undefined" && typeof SwarmManager.onTranslatePrefChanged === "function") {
+        SwarmManager.onTranslatePrefChanged();
+      }
+    });
+  });
+  document.getElementById("settings-ai-next-prompt")?.addEventListener("change", (e) => {
+    window.AIAssist.patch({ nextPromptEnabled: Boolean(e.target.checked) });
+  });
+  document.getElementById("settings-ai-rehydrate")?.addEventListener("change", (e) => {
+    window.AIAssist.patch({ postCompactRehydrateEnabled: Boolean(e.target.checked) });
+  });
+
+  // --- AI Assist Custom Inference Channel Subpage Event Wiring (draft-only provider switch) ---
+  document.getElementById("settings-ai-engine-mode")?.addEventListener("change", (e) => {
+    const newMode = String(e.target.value || "openai").trim().toLowerCase() || "openai";
+    const draft = aiAssistState.engineDraft;
+    if (newMode === draft.mode) return;
+    draft.dirty = true;
+    draft.mode = newMode;
+    draft.apiKey = "";
+    draft.showKey = false;
+    invalidateRemoteModelsWeb();
+    aiAssistState.remoteModels = [];
+    aiAssistState.remoteModelsSlotKey = "";
+    if (newMode === "builtin") {
+      draft.baseUrl = "";
+      draft.model = "";
+    } else {
+      const spec = getAIAssistProvidersWeb().find((item) => item.id === newMode);
+      const saved = getSavedProfileWeb(newMode);
+      draft.baseUrl = (saved && saved.baseUrl) ? saved.baseUrl : (spec?.defaultBaseUrl || "");
+      draft.model = (saved && saved.model) ? saved.model : (spec?.defaultModel || "");
+    }
+    const keyInput = document.getElementById("settings-ai-api-key");
+    const urlInput = document.getElementById("settings-ai-base-url");
+    const modelInput = document.getElementById("settings-ai-model-input");
+    if (keyInput) keyInput.value = "";
+    if (urlInput) urlInput.value = draft.baseUrl;
+    if (modelInput) modelInput.value = draft.model;
+    renderAIAssistEngineSubpage();
+  });
+
+  document.getElementById("btn-ai-engine-switch-builtin")?.addEventListener("click", () => {
+    submitEnginePatchWeb({ engineMode: "builtin" }, false);
+  });
+
+  document.getElementById("settings-ai-api-key")?.addEventListener("input", (e) => {
+    aiAssistState.engineDraft.dirty = true;
+    aiAssistState.engineDraft.apiKey = e.target.value || "";
+    aiAssistState.engineDraft.feedbackOk = null;
+    aiAssistState.engineDraft.feedbackMsg = "";
+    renderAIAssistEngineSubpage();
+  });
+
+  document.getElementById("btn-ai-key-toggle")?.addEventListener("click", () => {
+    aiAssistState.engineDraft.showKey = !aiAssistState.engineDraft.showKey;
+    renderAIAssistEngineSubpage();
+  });
+
+  document.getElementById("btn-ai-engine-key-clear")?.addEventListener("click", () => {
+    const draft = aiAssistState.engineDraft;
+    submitEnginePatchWeb({
+      engineMode: draft.mode,
+      customBaseUrl: String(draft.baseUrl || "").trim(),
+      customModel: String(draft.model || "").trim(),
+      customApiKey: "",
+    }, false);
+  });
+
+  document.getElementById("settings-ai-base-url")?.addEventListener("input", (e) => {
+    aiAssistState.engineDraft.dirty = true;
+    aiAssistState.engineDraft.baseUrl = e.target.value || "";
+    invalidateRemoteModelsWeb();
+    renderAIAssistEngineSubpage();
+  });
+
+  document.getElementById("settings-ai-model-input")?.addEventListener("input", (e) => {
+    aiAssistState.engineDraft.dirty = true;
+    aiAssistState.engineDraft.model = e.target.value || "";
+    aiAssistState.engineDraft.feedbackOk = null;
+    aiAssistState.engineDraft.feedbackMsg = "";
+    renderAIAssistEngineSubpage();
+  });
+
+  document.getElementById("btn-ai-fetch-models")?.addEventListener("click", () => {
+    const draft = aiAssistState.engineDraft;
+    const slot = originSlotKeyWeb(draft.mode, draft.baseUrl);
+    if (aiAssistState.remoteModels.length > 0 && aiAssistState.remoteModelsSlotKey === slot) {
+      const dlg = document.getElementById("dialog-ai-remote-models");
+      const searchInput = document.getElementById("ai-remote-models-search");
+      if (searchInput) searchInput.value = "";
+      renderRemoteModelsDialogList();
+      if (dlg && !dlg.open) dlg.showModal();
+      return;
+    }
+    fetchRemoteModelsWeb(true);
+  });
+
+  document.getElementById("btn-ai-engine-save")?.addEventListener("click", () => {
+    const draft = aiAssistState.engineDraft;
+    const patch = {
+      engineMode: draft.mode,
+      customBaseUrl: String(draft.baseUrl || "").trim(),
+      customModel: String(draft.model || "").trim(),
+    };
+    const k = String(draft.apiKey || "").trim();
+    if (k) patch.customApiKey = k;
+    submitEnginePatchWeb(patch, false);
+  });
+
+  document.getElementById("btn-ai-engine-save-test")?.addEventListener("click", () => {
+    const draft = aiAssistState.engineDraft;
+    const patch = {
+      engineMode: draft.mode,
+      customBaseUrl: String(draft.baseUrl || "").trim(),
+      customModel: String(draft.model || "").trim(),
+      testConnection: true,
+    };
+    const k = String(draft.apiKey || "").trim();
+    if (k) patch.customApiKey = k;
+    submitEnginePatchWeb(patch, true);
+  });
+
+  document.getElementById("btn-ai-remote-models-refresh")?.addEventListener("click", () => {
+    fetchRemoteModelsWeb(false);
+  });
+  document.getElementById("btn-ai-remote-models-close")?.addEventListener("click", () => {
+    const dlg = document.getElementById("dialog-ai-remote-models");
+    if (dlg?.open) dlg.close();
+  });
+  document.getElementById("ai-remote-models-search")?.addEventListener("input", () => {
+    renderRemoteModelsDialogList();
+  });
+  document.getElementById("dialog-ai-remote-models")?.addEventListener("click", (e) => {
+    const dlg = e.currentTarget;
+    if (e.target === dlg && dlg.open) dlg.close();
+  });
+
+  window.addEventListener("mgy:languagechange", () => {
+    syncAIAssistUI();
+    window.AIAssist?.refresh?.();
+    hydrateOpenStepDetailsWeb(document.getElementById("messages-stream"), true);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      window.AIAssist.refresh();
+    }
+  });
+  syncAIAssistUI();
+  window.AIAssist.refresh();
+
+  // Expand / Collapse Running Tasks Card
+  document.getElementById("btn-tasks-expand")?.addEventListener("click", () => {
+    RunningTasksManager.toggleExpand();
+  });
+
+  // Expand / Collapse Queued Messages Card
+  document.getElementById("btn-queued-expand")?.addEventListener("click", () => {
+    LocalQueueManager.toggleExpand();
+  });
+
+  // Add Image (+) Chip & File Input
+  const addImgBtn = document.getElementById("btn-add-image");
+  const imgFileInput = document.getElementById("image-file-input");
+  addImgBtn?.addEventListener("click", () => {
+    imgFileInput?.click();
+  });
+  imgFileInput?.addEventListener("change", (e) => {
+    if (e.target.files && e.target.files.length) {
+      handleFilesSelected(e.target.files);
+      e.target.value = "";
+    }
+  });
+
+  // Model Switch Chip (click to toggle favorites; long-press or right-click for full 2-level model menu)
+  const modelSwitchBtn = document.getElementById("btn-model-switch");
+  if (modelSwitchBtn) {
+    let modelLongPressTimer = null;
+    let suppressNextClick = false;
+    let modelStartX = 0;
+    let modelStartY = 0;
+    modelSwitchBtn.addEventListener("pointerdown", (e) => {
+      if (e.button === 2) return;
+      suppressNextClick = false;
+      modelStartX = e.clientX;
+      modelStartY = e.clientY;
+      clearTimeout(modelLongPressTimer);
+      modelLongPressTimer = setTimeout(() => {
+        suppressNextClick = true;
+        triggerHaptic("medium");
+        if (typeof openWebModelPicker === "function") openWebModelPicker(modelSwitchBtn);
+      }, 220);
+    });
+    const cancelPress = () => {
+      clearTimeout(modelLongPressTimer);
+      modelLongPressTimer = null;
+    };
+    modelSwitchBtn.addEventListener("pointermove", (e) => {
+      if (!modelLongPressTimer) return;
+      if (Math.hypot(e.clientX - modelStartX, e.clientY - modelStartY) > 10) {
+        cancelPress();
+      }
+    });
+    modelSwitchBtn.addEventListener("pointerup", cancelPress);
+    modelSwitchBtn.addEventListener("pointercancel", cancelPress);
+    modelSwitchBtn.addEventListener("pointerleave", cancelPress);
+    modelSwitchBtn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      cancelPress();
+      if (typeof openWebModelPicker === "function") openWebModelPicker(modelSwitchBtn);
+    });
+    modelSwitchBtn.addEventListener("click", () => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      if (typeof webPickerState !== "undefined" && webPickerState) {
+        dismissWebModelPicker();
+        return;
+      }
+      toggleModel();
+    });
+  }
+  updateModelSwitchUI();
+
+  // Chips
+
+  document.getElementById("btn-continue")?.addEventListener("click", handleContinue);
+  document.getElementById("btn-proceed")?.addEventListener("click", handleProceed);
+  document.getElementById("btn-proceed-dismiss")?.addEventListener("click", () => window.handleDismissProceed?.());
+
+  // Search Filter with iOS Clear Button
+  const searchInput = document.getElementById("conv-search");
+  const searchClearBtn = document.getElementById("btn-search-clear");
+  let convSearchDebounceTimer = 0;
+  if (searchInput) {
+    searchInput.closest(".search-capsule")?.addEventListener("click", (e) => {
+      if (e.target !== searchInput && !e.target.closest("button")) {
+        searchInput.focus();
+      }
+    });
+    searchInput.addEventListener("input", () => {
+      if (searchClearBtn) {
+        if (searchInput.value.trim().length > 0) {
+          searchClearBtn.classList.remove("hidden");
+        } else {
+          searchClearBtn.classList.add("hidden");
+        }
+      }
+      clearTimeout(convSearchDebounceTimer);
+      convSearchDebounceTimer = setTimeout(() => {
+        renderConversationList(currentTrajectories);
+      }, 120);
+      scheduleContentSearch();
+    });
+  }
+  if (searchClearBtn) {
+    searchClearBtn.addEventListener("click", () => {
+      clearTimeout(convSearchDebounceTimer);
+      if (searchInput) {
+        searchInput.value = "";
+        searchInput.focus();
+      }
+      searchClearBtn.classList.add("hidden");
+      renderConversationList(currentTrajectories);
+      scheduleContentSearch();
+    });
+  }
+
+  // Chat Input Auto-grow, Keyboard Dismissal Recovery & Dynamic Queue / Stop Controls
+  const chatInput = document.getElementById("chat-input");
+  const messagesStream = document.getElementById("messages-stream");
+
+  // Tap conversation view to dismiss keyboard smoothly (parity with iOS)
+  if (messagesStream) {
+    messagesStream.addEventListener("pointerdown", (e) => {
+      // Don't blur if tapping inside an input, button, or interactive control
+      if (e.target.closest("button, a, input, select, textarea, summary, .chip-pill")) return;
+      if (document.activeElement === chatInput) {
+        chatInput.blur();
+      }
+    });
+  }
+
+  if (chatInput) {
+    // Forward taps anywhere inside the 48px capsule padding synchronously to textarea
+    // so iOS WebKit treats the user gesture as direct input focus and summons the keyboard.
+    chatInput.closest(".textfield-wrapper")?.addEventListener("click", (e) => {
+      if (e.target !== chatInput && !e.target.closest("#btn-expand-input")) {
+        chatInput.focus();
+      }
+    });
+
+    chatInput.addEventListener("input", () => {
+      chatInput.style.height = "auto";
+      chatInput.style.height = Math.min(chatInput.scrollHeight, 120) + "px";
+      const scopeKey = typeof getActiveDraftScopeKey === "function" ? getActiveDraftScopeKey() : "";
+      if (scopeKey && window.MgyDraftsSync) {
+        clearTimeout(draftDebounceTimer);
+        window.MgyDraftsSync.updateText(
+          scopeKey,
+          chatInput.value,
+          typeof getActiveDraftMeta === "function" ? getActiveDraftMeta(scopeKey) : null
+        );
+      } else if (activeCascadeId) {
+        clearTimeout(draftDebounceTimer);
+        const textToSave = chatInput.value;
+        const targetId = activeCascadeId;
+        draftDebounceTimer = setTimeout(() => {
+          DraftManager.set(targetId, textToSave);
+        }, 300);
+      }
+      const isRunning = isCascadeRunning(activeCascadeId);
+      updateChatControls(isRunning, null, false);
+      window.Phase3?.syncExpandInputButton?.();
+    });
+
+    chatInput.addEventListener("focus", () => {
+      // Keep messages pinned to bottom if already near bottom; avoid unconditional
+      // window.scrollTo(0, 0) here so iOS Standalone WebClips that lift the scroll view
+      // instead of shrinking visualViewport.height never yank the input back behind the keyboard.
+      setTimeout(() => {
+        if (messagesStream && userIsNearBottom) {
+          messagesStream.scrollTop = messagesStream.scrollHeight;
+        }
+      }, 100);
+      setTimeout(() => {
+        if (messagesStream && userIsNearBottom) {
+          messagesStream.scrollTop = messagesStream.scrollHeight;
+        }
+      }, 320);
+    });
+
+    chatInput.addEventListener("blur", () => {
+      // Immediately flush roaming draft on composer blur
+      const scopeKey = typeof getActiveDraftScopeKey === "function" ? getActiveDraftScopeKey() : "";
+      if (scopeKey && typeof syncCurrentComposerToDraft === "function") {
+        syncCurrentComposerToDraft(scopeKey, { immediate: true, keepalive: true });
+      }
+      // Ensure window is not displaced when keyboard retracts without jerking messagesStream
+      window.scrollTo(0, 0);
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+    });
+
+    chatInput.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return; // Ignore IME composition (Chinese, Japanese, Korean)
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    // Support pasting image screenshots / files directly into chat input
+    chatInput.addEventListener("paste", (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const files = [];
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].kind === "file" || items[i].type.startsWith("image/")) {
+          const file = items[i].getAsFile();
+          if (file) files.push(file);
+        }
+      }
+      if (files.length > 0) {
+        handleFilesSelected(files);
+      }
+    });
+  }
+
+  // Roaming Draft Conflict Banner actions (prevent mousedown from stealing composer focus)
+  const draftConflictBanner = document.getElementById("draft-conflict-banner");
+  if (draftConflictBanner) {
+    draftConflictBanner.addEventListener("mousedown", (e) => {
+      if (e.target.closest("[data-draft-conflict-action]")) {
+        e.preventDefault();
+      }
+    });
+    draftConflictBanner.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-draft-conflict-action]");
+      if (!btn) return;
+      e.stopPropagation();
+      const action = btn.getAttribute("data-draft-conflict-action");
+      const scopeKey = draftConflictBanner.getAttribute("data-scope-key") || "";
+      if (action && typeof handleDraftConflictAction === "function") {
+        handleDraftConflictAction(action, scopeKey);
+      }
+    });
+  }
+
+  // Expanded long-text composer roaming draft sync (covers both conv:* and session:* scopes)
+  const expTextarea = document.getElementById("composer-expand-textarea");
+  if (expTextarea) {
+    expTextarea.addEventListener("input", () => {
+      const scopeKey = typeof getActiveDraftScopeKey === "function" ? getActiveDraftScopeKey() : "";
+      if (scopeKey && window.MgyDraftsSync) {
+        clearTimeout(draftDebounceTimer);
+        window.MgyDraftsSync.updateText(
+          scopeKey,
+          expTextarea.value,
+          typeof getActiveDraftMeta === "function" ? getActiveDraftMeta(scopeKey) : null
+        );
+      }
+    });
+    expTextarea.addEventListener("blur", () => {
+      const scopeKey = typeof getActiveDraftScopeKey === "function" ? getActiveDraftScopeKey() : "";
+      if (scopeKey && typeof syncCurrentComposerToDraft === "function") {
+        syncCurrentComposerToDraft(scopeKey, { immediate: true, keepalive: true });
+      }
+    });
+  }
+
+  renderRoute();
+  initQuotaModule();
+  initMarkdownViewer();
+  if (window.Phase3 && typeof window.Phase3.init === "function") {
+    window.Phase3.init();
+  }
+
+  // Handle PWA shortcut action query params e.g. /?action=new (reuses urlParams declared above)
+  if (urlParams.get("action") === "new") {
+    window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
+    setTimeout(() => {
+      openNewSheet();
+    }, 150);
+  }
+}
+
+if (document.readyState === "loading") {
+  window.addEventListener("DOMContentLoaded", initApp);
+} else {
+  initApp();
+}
