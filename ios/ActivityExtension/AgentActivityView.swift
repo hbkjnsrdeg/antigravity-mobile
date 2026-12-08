@@ -58,7 +58,7 @@ public struct AgentActivityWidget: Widget {
             }
             .widgetURL(activityDeepLinkURL(for: context.attributes))
         }
-        .supplementalActivityFamilies([.small])
+        // iOS 17 build: .supplementalActivityFamilies([.small]) 是 iOS 18 API，降级时移除
     }
     
     // MARK: - Dynamic Island Subviews
@@ -354,15 +354,9 @@ private struct AgentExpandedBottomView: View {
 
 private struct AgentActivityPresentationView: View {
     let context: ActivityViewContext<AgentActivityAttributes>
-    @Environment(\.activityFamily) private var activityFamily
-
+    // iOS 17 build: \.activityFamily 是 iOS 18 环境键，17 上只有锁屏形态
     var body: some View {
-        switch activityFamily {
-        case .small:
-            AgentSmallActivityView(context: context)
-        default:
-            AgentLockScreenView(context: context)
-        }
+        AgentLockScreenView(context: context)
     }
 }
 
